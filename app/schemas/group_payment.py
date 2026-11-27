@@ -78,7 +78,7 @@ class PaymentSettingsModel(BaseModel):
     allow_partial_payments: bool = True
     min_partial_amount: float = 100.0
     payment_gateway: str = "Razorpay"
-    razorpay_key_id: str = "rzp_test_TzeUn0Iazq0yuq"
+    razorpay_key_id: str = ""
     allowed_payment_methods: list[str] = ["UPI", "Net Banking", "Debit/Credit Card"]
     apply_to_existing_obligations: bool = False
 

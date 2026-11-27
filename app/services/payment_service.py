@@ -963,7 +963,7 @@ class PaymentService:
             "allow_partial_payments": True,
             "min_partial_amount": 100.0,
             "payment_gateway": "Razorpay",
-            "razorpay_key_id": settings.razorpay_key_id or "rzp_test_TzeUn0Iazq0yuq",
+            "razorpay_key_id": settings.razorpay_key_id,
             "allowed_payment_methods": ["UPI", "Net Banking", "Debit/Credit Card"],
         }
         if row:
@@ -975,6 +975,8 @@ class PaymentService:
                     defaults.update(json.loads(row))
                 except Exception:
                     pass
+        if settings.razorpay_key_id:
+            defaults["razorpay_key_id"] = settings.razorpay_key_id
         return defaults
 
     async def update_payment_settings(self, new_settings: dict[str, Any]) -> dict[str, Any]:
