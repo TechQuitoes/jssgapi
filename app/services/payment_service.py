@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -34,7 +34,10 @@ from app.models.fee import Fee
 from app.models.group import SocialGroup
 from app.models.group_payment_obligation import GroupPaymentObligation
 from app.models.member import Member
+from app.models.notification import Notification
 from app.models.payment import Payment, PaymentTransaction
+from app.models.receipt import Receipt
+from app.models.user import User
 from app.models.webhook_event import WebhookEvent
 from app.repositories.group_repository import GroupRepository
 from app.repositories.obligation_repository import GroupPaymentObligationRepository
@@ -52,6 +55,7 @@ from app.schemas.group_payment import (
     PaymentSummaryOut,
 )
 from app.services.audit_service import AuditService
+from app.services.receipt_service import ReceiptService
 from app.utils.helpers import financial_year_for, format_to_dd_mm_yyyy
 
 logger = logging.getLogger(__name__)
@@ -67,6 +71,7 @@ class PaymentService:
         self.webhook_events = WebhookEventRepository(session)
         self.groups = GroupRepository(session)
         self.audit = AuditService(session)
+        self.receipt_service = ReceiptService(session)
 
     # ── Group Payment Obligations & Ledger ──────────────────────────────
 
@@ -466,6 +471,14 @@ class PaymentService:
             user_agent=user_agent,
         )
 
+        receipt = None
+        try:
+            receipt = await self.receipt_service.get_or_create_receipt(payment)
+        except Exception as exc:
+            logger.warning("Failed to generate receipt for checkout payment %s: %s", payment.id, exc)
+
+        receipt_no = receipt.receipt_number if receipt else razorpay_payment_id
+
         try:
             from app.services.notification_service import create_payment_notification
 
@@ -475,7 +488,7 @@ class PaymentService:
                 amount=captured_amount,
                 group_id=group_id,
                 group_name=obligation.group_name or f"Group {group_id}",
-                receipt_no=razorpay_payment_id,
+                receipt_no=receipt_no,
                 transaction_id=razorpay_payment_id,
                 order_id=razorpay_order_id,
                 recipient_id=user_id,
@@ -735,7 +748,21 @@ class PaymentService:
             payment.status = PaymentStatus.SUCCESS.value
             payment.provider_reference = razorpay_payment_id
             payment.paid_at = datetime.now(UTC)
-            payment.provider_metadata = json.dumps(rz_payment)
+            try:
+                current_meta = (
+                    json.loads(payment.provider_metadata)
+                    if isinstance(payment.provider_metadata, str)
+                    else dict(payment.provider_metadata or {})
+                )
+            except Exception:
+                current_meta = {}
+            current_meta["razorpay_payment"] = rz_payment
+            rz_notes = rz_payment.get("notes") or {}
+            if not current_meta.get("donor_name") and rz_notes.get("donor_name"):
+                current_meta["donor_name"] = rz_notes.get("donor_name")
+            if not current_meta.get("donor_phone") and rz_notes.get("donor_phone"):
+                current_meta["donor_phone"] = rz_notes.get("donor_phone")
+            payment.provider_metadata = json.dumps(current_meta)
 
         # Record payment transaction
         await self.transactions.create_for_payment(
@@ -762,6 +789,86 @@ class PaymentService:
             fee = res.scalar_one_or_none()
             if fee:
                 fee.status = FeeStatus.PAID.value
+
+        if payment.workflow == PaymentWorkflow.MEMBER_CONTRIBUTION.value:
+            try:
+                current_meta = {}
+                if payment.provider_metadata:
+                    try:
+                        current_meta = (
+                            json.loads(payment.provider_metadata)
+                            if isinstance(payment.provider_metadata, str)
+                            else dict(payment.provider_metadata or {})
+                        )
+                    except Exception:
+                        current_meta = {}
+
+                donor_name = current_meta.get("donor_name")
+                donor_phone = current_meta.get("donor_phone")
+                purpose = current_meta.get("purpose")
+                donor_user_id = None
+                if current_meta.get("donor_user_id"):
+                    try:
+                        donor_user_id = uuid.UUID(str(current_meta.get("donor_user_id")))
+                    except Exception:
+                        pass
+
+                resolved_name, resolved_phone, member = await self._resolve_user_or_member_identity(
+                    user_id=donor_user_id,
+                    custom_name=donor_name,
+                    custom_phone=donor_phone,
+                    member_id=payment.member_id,
+                )
+                if not payment.member_id and member:
+                    payment.member_id = member.id
+                if not payment.group_id and member and member.group_id:
+                    payment.group_id = member.group_id
+
+                receipt = await self.receipt_service.get_or_create_receipt(
+                    payment,
+                    donor_name=resolved_name,
+                    donor_phone=resolved_phone,
+                    purpose=purpose,
+                )
+
+                n_check = await self.session.execute(
+                    select(Notification.id).where(
+                        Notification.entity_id == payment.id,
+                        Notification.notification_type == "CONTRIBUTION",
+                    ).limit(1)
+                )
+                if n_check.scalar_one_or_none() is None:
+                    from app.services.notification_service import create_payment_notification
+
+                    group_name = None
+                    if payment.group_id:
+                        grp = await self.groups.get_by_id(payment.group_id)
+                        if grp:
+                            group_name = grp.name
+                    member_user_id = donor_user_id or (member.user_id if member else None)
+                    await create_payment_notification(
+                        self.session,
+                        category="contribution",
+                        amount=captured_amount,
+                        group_id=payment.group_id,
+                        donor_name=resolved_name,
+                        group_name=group_name,
+                        purpose=purpose or "Voluntary Contribution",
+                        receipt_no=receipt.receipt_number if receipt else razorpay_payment_id,
+                        transaction_id=razorpay_payment_id,
+                        order_id=razorpay_order_id,
+                        recipient_id=member_user_id,
+                        payment_id=payment.id,
+                        sent_at=datetime.now(UTC),
+                        link="/admin/contributions",
+                    )
+            except Exception as exc:
+                logger.warning("Failed to complete contribution in webhook: %s", exc)
+        else:
+            try:
+                await self.receipt_service.get_or_create_receipt(payment)
+            except Exception as exc:
+                logger.warning("Failed to generate receipt on webhook capture: %s", exc)
 
         await self.session.flush()
         return razorpay_payment_id, razorpay_order_id
@@ -1409,12 +1516,13 @@ class PaymentService:
 
         # 3. Idempotency: if already verified, return success
         if payment.status == PaymentStatus.SUCCESS.value:
+            existing_receipt = await self.receipt_service.get_by_payment_id(payment.id)
             response = GroupFeeVerifyResponse(
                 status="SUCCESS",
                 message="Payment already verified",
                 transaction_id=payment.provider_reference or razorpay_payment_id,
                 paid_at=payment.paid_at,
-                receipt_url=None,
+                receipt_url=existing_receipt.download_url if existing_receipt else None,
             )
             return response.model_dump(mode="json")
 
@@ -1505,13 +1613,40 @@ class PaymentService:
                 if grp:
                     group_name = grp.name
 
+            receipt = None
+            try:
+                receipt = await self.receipt_service.get_or_create_receipt(payment)
+            except Exception as exc:
+                logger.warning("Failed to generate group fee receipt: %s", exc)
+
+            receipt_no = receipt.receipt_number if receipt else razorpay_payment_id
+            receipt_url = receipt.download_url if receipt else None
+
+            payer_name = None
+            if payment.member_id:
+                m_res = await self.session.execute(
+                    select(Member).where(Member.id == payment.member_id).limit(1)
+                )
+                m = m_res.scalar_one_or_none()
+                if m:
+                    parts = [m.first_name, getattr(m, "middle_name", None), m.last_name]
+                    payer_name = " ".join(p.strip() for p in parts if p and p.strip())
+            if not payer_name and user_id:
+                u_res = await self.session.execute(
+                    select(User).where(User.id == user_id).limit(1)
+                )
+                u = u_res.scalar_one_or_none()
+                if u and u.full_name:
+                    payer_name = u.full_name
+
             await create_payment_notification(
                 self.session,
                 category="group_payment",
                 amount=captured_amount,
                 group_id=payment.group_id,
+                donor_name=payer_name,
                 group_name=group_name,
-                receipt_no=razorpay_payment_id,
+                receipt_no=receipt_no,
                 transaction_id=razorpay_payment_id,
                 order_id=razorpay_order_id,
                 recipient_id=user_id,
@@ -1529,7 +1664,7 @@ class PaymentService:
             message="Payment verified successfully",
             transaction_id=razorpay_payment_id,
             paid_at=paid_at,
-            receipt_url=None,  # Receipt generation can be added later
+            receipt_url=receipt_url,
         )
         return response.model_dump(mode="json")
 
@@ -1558,6 +1693,15 @@ class PaymentService:
         )
         result = await self.session.execute(stmt)
         payments = list(result.scalars().all())
+
+        payment_ids = [p.id for p in payments]
+        receipt_map: dict[uuid.UUID, Receipt] = {}
+        if payment_ids:
+            rc_res = await self.session.execute(
+                select(Receipt).where(Receipt.payment_id.in_(payment_ids))
+            )
+            for r in rc_res.scalars().all():
+                receipt_map[r.payment_id] = r
 
         items: list[dict[str, Any]] = []
         for p in payments:
@@ -1591,6 +1735,11 @@ class PaymentService:
             )
             method = tx_result.scalar_one_or_none()
 
+            receipt = receipt_map.get(p.id)
+            receipt_url = receipt.download_url if receipt else (
+                f"{settings.public_base_url.rstrip('/')}/api/v1/payments/{p.id}/receipt/download"
+            )
+
             item = GroupPaymentHistoryItem(
                 payment_id=p.id,
                 financial_year=fy,
@@ -1599,7 +1748,7 @@ class PaymentService:
                 status=p.status,
                 transaction_id=p.provider_reference,
                 paid_at=p.paid_at,
-                receipt_url=None,
+                receipt_url=receipt_url,
                 payment_method=method,
                 created_at=p.created_at,
             )
@@ -1646,6 +1795,144 @@ class PaymentService:
 
     # ── Voluntary Contribution / Donation Flow ────────────────────────────
 
+    async def _resolve_user_or_member_identity(
+        self,
+        *,
+        user: Any | None = None,
+        user_id: uuid.UUID | None = None,
+        custom_name: str | None = None,
+        custom_phone: str | None = None,
+        member_id: uuid.UUID | None = None,
+    ) -> tuple[str, str | None, Member | None]:
+        """Authoritatively resolve donor/payer name, phone, and Member profile.
+
+        Priority for Name:
+        1. Explicit valid custom_name passed from the app (not placeholder/generic)
+        2. Linked Member record: first_name [middle_name] last_name
+        3. User profile: full_name (if not a generic placeholder like 'Group Admin User')
+        4. Any non-empty member first_name or user full_name fallback
+        5. "एक सदस्य" default fallback
+
+        Priority for Phone:
+        1. Explicit custom_phone
+        2. Member.contact_phone
+        3. User.phone_number
+
+        Auto-links Member.user_id = user.id if matched via phone number.
+        """
+        GENERIC_NAMES = {
+            "group admin user",
+            "super admin user",
+            "admin user",
+            "admin",
+            "user",
+            "test user",
+            "system admin",
+            "null",
+            "undefined",
+            "none",
+            "",
+        }
+
+        effective_user = user
+        if effective_user is None and user_id is not None:
+            u_res = await self.session.execute(select(User).where(User.id == user_id).limit(1))
+            effective_user = u_res.scalar_one_or_none()
+
+        eff_user_id = getattr(effective_user, "id", None) if effective_user else None
+        member: Member | None = None
+
+        # 1. Search member by user_id
+        if eff_user_id is not None:
+            m_res = await self.session.execute(
+                select(Member)
+                .options(selectinload(Member.group_memberships), selectinload(Member.group))
+                .where(Member.user_id == eff_user_id, Member.is_deleted.is_(False))
+                .limit(1)
+            )
+            member = m_res.scalar_one_or_none()
+
+        # 2. Search member by member_id
+        if member is None and member_id is not None:
+            m_res = await self.session.execute(
+                select(Member)
+                .options(selectinload(Member.group_memberships), selectinload(Member.group))
+                .where(Member.id == member_id, Member.is_deleted.is_(False))
+                .limit(1)
+            )
+            member = m_res.scalar_one_or_none()
+
+        # 3. Search member by phone number
+        phone_to_match = (
+            getattr(effective_user, "phone_number", None)
+            or (custom_phone.strip() if custom_phone and custom_phone.strip() else None)
+        )
+        if member is None and phone_to_match:
+            user_phone = str(phone_to_match).strip()
+            digits = "".join(filter(str.isdigit, user_phone))
+            phone_candidates = {user_phone, digits}
+            if len(digits) >= 10:
+                last10 = digits[-10:]
+                phone_candidates.update({
+                    last10,
+                    f"+91{last10}",
+                    f"+91 {last10}",
+                    f"0{last10}",
+                })
+            phone_candidates.discard("")
+
+            m_res = await self.session.execute(
+                select(Member)
+                .options(selectinload(Member.group_memberships), selectinload(Member.group))
+                .where(Member.contact_phone.in_(phone_candidates), Member.is_deleted.is_(False))
+                .limit(1)
+            )
+            member = m_res.scalar_one_or_none()
+            if member and eff_user_id and not member.user_id:
+                member.user_id = eff_user_id
+
+        # Resolve authoritative name
+        resolved_name: str | None = None
+
+        # A) Explicit custom_name
+        if custom_name and custom_name.strip():
+            clean_custom = custom_name.strip()
+            if clean_custom.lower() not in GENERIC_NAMES:
+                resolved_name = clean_custom
+
+        # B) Member profile name
+        if not resolved_name and member:
+            parts = [member.first_name, getattr(member, "middle_name", None), member.last_name]
+            m_full = " ".join(p.strip() for p in parts if p and p.strip())
+            if m_full and m_full.lower() not in GENERIC_NAMES:
+                resolved_name = m_full
+
+        # C) User full_name
+        if not resolved_name and effective_user and getattr(effective_user, "full_name", None):
+            u_full = str(effective_user.full_name).strip()
+            if u_full and u_full.lower() not in GENERIC_NAMES:
+                resolved_name = u_full
+
+        # D) Fallback
+        if not resolved_name:
+            if member and member.first_name:
+                resolved_name = member.first_name.strip()
+            elif effective_user and getattr(effective_user, "full_name", None):
+                resolved_name = str(effective_user.full_name).strip()
+            else:
+                resolved_name = "एक सदस्य"
+
+        # Resolve phone
+        resolved_phone: str | None = None
+        if custom_phone and custom_phone.strip():
+            resolved_phone = custom_phone.strip()
+        elif member and getattr(member, "contact_phone", None):
+            resolved_phone = member.contact_phone
+        elif effective_user and getattr(effective_user, "phone_number", None):
+            resolved_phone = effective_user.phone_number
+
+        return resolved_name, resolved_phone, member
+
     async def create_contribution_order(
         self,
         *,
@@ -1655,6 +1942,8 @@ class PaymentService:
         event_id: uuid.UUID | None = None,
         purpose: str | None = None,
         notes: str | None = None,
+        donor_name: str | None = None,
+        donor_phone: str | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> dict[str, Any]:
@@ -1671,26 +1960,17 @@ class PaymentService:
         if amount <= Decimal("0"):
             raise BadRequestException("Contribution amount must be greater than 0")
 
-        # Optional member check (link if this user has an associated member profile)
-        member_id: uuid.UUID | None = None
-        member_group_id: uuid.UUID | None = None
-        user_id = getattr(user, "id", None)
-        member: Member | None = None
-        if user_id is not None:
-            member_stmt = (
-                select(Member)
-                .options(selectinload(Member.group_memberships))
-                .where(Member.user_id == user_id)
-                .limit(1)
-            )
-            member_res = await self.session.execute(member_stmt)
-            member = member_res.scalar_one_or_none()
-            if member is not None:
-                member_id = member.id
-                member_group_id = member.group_id
-                if not member_group_id and member.group_memberships:
-                    sorted_memberships = sorted(member.group_memberships, key=lambda m: m.priority)
-                    member_group_id = sorted_memberships[0].group_id
+        donor_full_name, donor_contact_phone, member = await self._resolve_user_or_member_identity(
+            user=user,
+            custom_name=donor_name,
+            custom_phone=donor_phone,
+        )
+
+        member_id: uuid.UUID | None = member.id if member else None
+        member_group_id: uuid.UUID | None = member.group_id if member else None
+        if member and not member_group_id and member.group_memberships:
+            sorted_memberships = sorted(member.group_memberships, key=lambda m: m.priority)
+            member_group_id = sorted_memberships[0].group_id
 
         # Optional group check:
         # Priority: explicit group_id parameter > user.group_id > member.group_id
@@ -1709,6 +1989,8 @@ class PaymentService:
             "workflow": PaymentWorkflow.MEMBER_CONTRIBUTION.value,
             "user_id": str(user.id),
             "purpose": (purpose or "General Contribution")[:100],
+            "donor_name": (donor_full_name or "")[:100],
+            "donor_phone": (donor_contact_phone or "")[:30],
         }
         if effective_group_id:
             order_notes["group_id"] = str(effective_group_id)
@@ -1722,13 +2004,6 @@ class PaymentService:
             notes=order_notes,
         )
         razorpay_order_id = razorpay_order["id"]
-
-        donor_full_name = getattr(user, "full_name", None)
-        if not donor_full_name and member:
-            donor_full_name = f"{member.first_name} {member.last_name or ''}".strip()
-        donor_contact_phone = getattr(user, "phone_number", None)
-        if not donor_contact_phone and member and getattr(member, "contact_phone", None):
-            donor_contact_phone = member.contact_phone
 
         metadata = {
             "razorpay_order": razorpay_order,
@@ -1831,16 +2106,57 @@ class PaymentService:
         # Extract metadata
         purpose = None
         donor_name = None
+        donor_phone = None
+        meta = {}
         if payment.provider_metadata:
             try:
-                meta = json.loads(payment.provider_metadata)
+                meta = (
+                    json.loads(payment.provider_metadata)
+                    if isinstance(payment.provider_metadata, str)
+                    else dict(payment.provider_metadata or {})
+                )
                 purpose = meta.get("purpose")
                 donor_name = meta.get("donor_name")
+                donor_phone = meta.get("donor_phone")
+            except Exception:
+                meta = {}
+
+        donor_user_id = None
+        if meta.get("donor_user_id"):
+            try:
+                donor_user_id = uuid.UUID(str(meta.get("donor_user_id")))
             except Exception:
                 pass
 
+        # Authoritatively resolve name and member profile
+        resolved_name, resolved_phone, member = await self._resolve_user_or_member_identity(
+            user_id=user_id or donor_user_id,
+            custom_name=donor_name,
+            custom_phone=donor_phone,
+            member_id=payment.member_id,
+        )
+        donor_name = resolved_name
+        donor_phone = resolved_phone or donor_phone
+
+        if not payment.member_id and member:
+            payment.member_id = member.id
+        if not payment.group_id and member and member.group_id:
+            payment.group_id = member.group_id
+
         # 3. Idempotency check: if already success, return immediately
         if payment.status == PaymentStatus.SUCCESS.value:
+            existing_receipt = await self.receipt_service.get_by_payment_id(payment.id)
+            if not existing_receipt:
+                try:
+                    existing_receipt = await self.receipt_service.get_or_create_receipt(
+                        payment,
+                        donor_name=donor_name,
+                        donor_phone=donor_phone,
+                        purpose=purpose,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to create receipt in idempotency branch: %s", exc)
+
             response = ContributionVerifyResponse(
                 status="SUCCESS",
                 message="Contribution already verified",
@@ -1850,7 +2166,7 @@ class PaymentService:
                 paid_at=payment.paid_at,
                 purpose=purpose,
                 donor_name=donor_name,
-                receipt_url=None,
+                receipt_url=existing_receipt.download_url if existing_receipt else None,
             )
             return response.model_dump(mode="json")
 
@@ -1874,12 +2190,11 @@ class PaymentService:
         payment.provider_reference = razorpay_payment_id
         payment.paid_at = paid_at
 
-        try:
-            current_meta = json.loads(payment.provider_metadata or "{}")
-        except Exception:
-            current_meta = {}
-        current_meta["razorpay_payment"] = rz_payment
-        payment.provider_metadata = json.dumps(current_meta)
+        meta["razorpay_payment"] = rz_payment
+        meta["donor_name"] = donor_name
+        if donor_phone:
+            meta["donor_phone"] = donor_phone
+        payment.provider_metadata = json.dumps(meta)
 
         # 6. Record transaction
         await self.transactions.create_for_payment(
@@ -1910,44 +2225,31 @@ class PaymentService:
             user_agent=user_agent,
         )
 
+        # 7. Receipt and Notification
+        group_name = None
+        if payment.group_id:
+            grp = await self.groups.get_by_id(payment.group_id)
+            if grp:
+                group_name = grp.name
+
+        receipt = None
+        try:
+            receipt = await self.receipt_service.get_or_create_receipt(
+                payment,
+                donor_name=donor_name,
+                donor_phone=donor_phone,
+                purpose=purpose,
+            )
+        except Exception as exc:
+            logger.warning("Failed to generate contribution receipt: %s", exc)
+
+        receipt_no = receipt.receipt_number if receipt else razorpay_payment_id
+        receipt_url = receipt.download_url if receipt else None
+
         try:
             from app.services.notification_service import create_payment_notification
 
-            # Resolve group from member if payment.group_id was not set
-            if not payment.group_id and payment.member_id:
-                m_res = await self.session.execute(
-                    select(Member)
-                    .options(selectinload(Member.group))
-                    .where(Member.id == payment.member_id)
-                    .limit(1)
-                )
-                m = m_res.scalar_one_or_none()
-                if m and m.group_id:
-                    payment.group_id = m.group_id
-
-            group_name = None
-            if payment.group_id:
-                grp = await self.groups.get_by_id(payment.group_id)
-                if grp:
-                    group_name = grp.name
-
-            member_user_id = user_id
-            if not member_user_id and payment.member_id:
-                m_res = await self.session.execute(select(Member).where(Member.id == payment.member_id).limit(1))
-                m = m_res.scalar_one_or_none()
-                if m:
-                    member_user_id = m.user_id
-                    if not donor_name:
-                        donor_name = f"{m.first_name} {m.last_name or ''}".strip()
-
-            if not member_user_id and current_meta and current_meta.get("donor_user_id"):
-                try:
-                    member_user_id = uuid.UUID(str(current_meta.get("donor_user_id")))
-                except Exception:
-                    pass
-
-            if not donor_name and current_meta and current_meta.get("donor_name"):
-                donor_name = current_meta.get("donor_name")
+            member_user_id = user_id or donor_user_id or (member.user_id if member else None)
 
             await create_payment_notification(
                 self.session,
@@ -1957,7 +2259,7 @@ class PaymentService:
                 donor_name=donor_name,
                 group_name=group_name,
                 purpose=purpose or "Voluntary Contribution",
-                receipt_no=razorpay_payment_id,
+                receipt_no=receipt_no,
                 transaction_id=razorpay_payment_id,
                 order_id=razorpay_order_id,
                 recipient_id=member_user_id,
@@ -1979,7 +2281,7 @@ class PaymentService:
             paid_at=paid_at,
             purpose=purpose,
             donor_name=donor_name,
-            receipt_url=None,
+            receipt_url=receipt_url,
         )
         return response.model_dump(mode="json")
 
@@ -2009,16 +2311,39 @@ class PaymentService:
             effective_group_id = group_id or user.group_id
             stmt = stmt.where(Payment.group_id == effective_group_id)
         else:
-            # MEMBER: filter to payments linked to their member id or group
+            # MEMBER: filter to payments linked to their member id, user id, or group
             member_id: uuid.UUID | None = None
             user_id = getattr(user, "id", None)
             if user_id is not None:
-                member_stmt = select(Member.id).where(Member.user_id == user_id).limit(1)
+                member_stmt = select(Member.id).where(Member.user_id == user_id, Member.is_deleted.is_(False)).limit(1)
                 member_res = await self.session.execute(member_stmt)
                 member_id = member_res.scalar_one_or_none()
 
-            if member_id is not None:
+            if member_id is None and user and getattr(user, "phone_number", None):
+                user_phone = str(user.phone_number).strip()
+                digits = "".join(filter(str.isdigit, user_phone))
+                phone_candidates = {user_phone, digits}
+                if len(digits) >= 10:
+                    last10 = digits[-10:]
+                    phone_candidates.update({last10, f"+91{last10}", f"0{last10}"})
+                phone_candidates.discard("")
+                member_stmt = select(Member.id).where(
+                    Member.contact_phone.in_(phone_candidates), Member.is_deleted.is_(False)
+                ).limit(1)
+                member_res = await self.session.execute(member_stmt)
+                member_id = member_res.scalar_one_or_none()
+
+            if member_id is not None and user_id is not None:
+                stmt = stmt.where(
+                    or_(
+                        Payment.member_id == member_id,
+                        Payment.provider_metadata.contains(f'"donor_user_id": "{user_id}"'),
+                    )
+                )
+            elif member_id is not None:
                 stmt = stmt.where(Payment.member_id == member_id)
+            elif user_id is not None:
+                stmt = stmt.where(Payment.provider_metadata.contains(f'"donor_user_id": "{user_id}"'))
             elif getattr(user, "group_id", None):
                 stmt = stmt.where(Payment.group_id == user.group_id)
 
@@ -2037,6 +2362,15 @@ class PaymentService:
         )
         result = await self.session.execute(stmt)
         payments = list(result.scalars().all())
+
+        payment_ids = [p.id for p in payments]
+        receipt_map: dict[uuid.UUID, Receipt] = {}
+        if payment_ids:
+            rc_res = await self.session.execute(
+                select(Receipt).where(Receipt.payment_id.in_(payment_ids))
+            )
+            for r in rc_res.scalars().all():
+                receipt_map[r.payment_id] = r
 
         items: list[dict[str, Any]] = []
         for p in payments:
@@ -2058,6 +2392,13 @@ class PaymentService:
                 except Exception:
                     pass
 
+            receipt = receipt_map.get(p.id)
+            if receipt:
+                receipt_no = receipt.receipt_number
+                receipt_url = receipt.download_url
+            else:
+                receipt_url = f"{settings.public_base_url.rstrip('/')}/api/v1/payments/{p.id}/receipt/download"
+
             group_name = p.group.name if p.group else None
             effective_group_id = p.group_id
             if not group_name and p.member and p.member.group:
@@ -2078,6 +2419,7 @@ class PaymentService:
                 order_id=p.order_id,
                 transaction_id=p.provider_reference,
                 receipt_no=receipt_no,
+                receipt_url=receipt_url,
                 amount=p.amount,
                 currency=p.currency,
                 status=p.status,
@@ -2181,6 +2523,21 @@ class PaymentService:
             workflow=PaymentWorkflow.MEMBER_CONTRIBUTION.value,
         )
 
+        receipt = None
+        try:
+            receipt = await self.receipt_service.get_or_create_receipt(
+                payment,
+                donor_name=donor_name or member_name,
+                donor_phone=donor_phone,
+                purpose=purpose or "General Contribution",
+                notes=notes,
+            )
+        except Exception as exc:
+            logger.warning("Failed to generate manual contribution receipt: %s", exc)
+
+        final_receipt_no = receipt.receipt_number if receipt else receipt_code
+        final_receipt_url = receipt.download_url if receipt else None
+
         try:
             from app.services.notification_service import create_payment_notification
 
@@ -2199,7 +2556,7 @@ class PaymentService:
                 donor_name=donor_name or member_name,
                 group_name=group_name,
                 purpose=purpose or "General Contribution",
-                receipt_no=receipt_code,
+                receipt_no=final_receipt_no,
                 transaction_id=txn_ref,
                 order_id=order_code,
                 recipient_id=member_user_id,
@@ -2214,7 +2571,8 @@ class PaymentService:
             "id": str(payment.id),
             "order_id": payment.order_id,
             "transaction_id": txn_ref,
-            "receipt_no": receipt_code,
+            "receipt_no": final_receipt_no,
+            "receipt_url": final_receipt_url,
             "amount": float(payment.amount),
             "currency": payment.currency,
             "status": payment.status,

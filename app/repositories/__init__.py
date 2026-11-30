@@ -28,5 +28,6 @@ from app.repositories.payment_repository import (  # noqa: F401
 from app.repositories.professional_repository import (
     ProfessionalInfoRepository,  # noqa: F401
 )
+from app.repositories.receipt_repository import ReceiptRepository  # noqa: F401
 from app.repositories.trustee_repository import TrusteeRepository  # noqa: F401
 from app.repositories.user_repository import UserRepository  # noqa: F401

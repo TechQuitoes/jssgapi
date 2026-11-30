@@ -4,19 +4,20 @@ import json
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
-from app.core.exceptions import NotFoundException
+from app.core.exceptions import BadRequestException, NotFoundException
 from app.core.permissions import Permission
 from app.core.responses import created, ok, paginated
-from app.dependencies import CurrentUser, DBSession, require_permission
+from app.dependencies import CurrentUser, DBSession, OptionalUser, require_permission
 from app.models.member import Member
 from app.models.payment import Payment
 from app.repositories.group_repository import GroupRepository
 from app.repositories.payment_repository import PaymentRepository
+from app.schemas.receipt import ReceiptOut
 from app.schemas.group_payment import (
     GroupCheckoutOrderCreateRequest,
     GroupObligationOut,
@@ -358,6 +359,8 @@ async def create_contribution_order(
         event_id=body.event_id,
         purpose=body.purpose,
         notes=body.notes,
+        donor_name=body.donor_name,
+        donor_phone=body.donor_phone,
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
     )
@@ -512,6 +515,14 @@ async def verify_payment(
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
     )
+    receipt_url = None
+    if verified_payment.status == "SUCCESS":
+        try:
+            rc = await service.receipt_service.get_or_create_receipt(verified_payment)
+            receipt_url = rc.download_url
+        except Exception as exc:
+            logger.warning("Failed to generate receipt: %s", exc)
+
     return ok(
         "Payment verified successfully",
         {
@@ -519,7 +530,7 @@ async def verify_payment(
             "message": "Payment verified successfully",
             "transaction_id": verified_payment.provider_reference or body.razorpay_payment_id,
             "paid_at": verified_payment.paid_at,
-            "receipt_url": None,
+            "receipt_url": receipt_url,
         },
     )
 
@@ -561,3 +572,99 @@ async def verify_payment_manual(
         status=PaymentStatus.SUCCESS,
     )
     return ok("Payment verified successfully", PaymentOut.model_validate(payment))
+
+
+# ── Receipt Endpoints ───────────────────────────────────────────────────────
+
+
+@router.get("/{payment_id}/receipt")
+async def get_payment_receipt(
+    payment_id: UUID,
+    db: DBSession,
+    current_user: OptionalUser = None,
+):
+    """Get metadata for a generated payment receipt.
+
+    If payment is SUCCESS and receipt has not yet been generated, it is
+    automatically generated on demand.
+    """
+    from app.core.constants import PaymentStatus
+
+    service = PaymentService(db)
+    payment = await service.payments.get_by_id(payment_id)
+    if payment is None:
+        raise NotFoundException("Payment", str(payment_id))
+
+    if payment.status != PaymentStatus.SUCCESS.value:
+        raise BadRequestException(f"Receipt is only available for successful payments (status: {payment.status})")
+
+    receipt = await service.receipt_service.get_or_create_receipt(payment)
+    return ok("Receipt retrieved successfully", ReceiptOut.model_validate(receipt))
+
+
+@router.get("/{payment_id}/receipt/download")
+async def download_payment_receipt_pdf(
+    payment_id: UUID,
+    db: DBSession,
+    inline: bool = Query(default=False, description="View inline in browser/app if true"),
+    current_user: OptionalUser = None,
+):
+    """Download official PDF receipt for a payment.
+
+    Returns the receipt as an A4 application/pdf.
+    """
+    from app.core.constants import PaymentStatus
+
+    service = PaymentService(db)
+    payment = await service.payments.get_by_id(payment_id)
+    if payment is None:
+        raise NotFoundException("Payment", str(payment_id))
+
+    if payment.status != PaymentStatus.SUCCESS.value:
+        raise BadRequestException(f"Receipt is only available for successful payments (status: {payment.status})")
+
+    receipt = await service.receipt_service.get_or_create_receipt(payment)
+    pdf_bytes, filename = await service.receipt_service.get_receipt_pdf_bytes(receipt)
+
+    disposition = "inline" if inline else "attachment"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "Content-Type": "application/pdf",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
+
+
+@router.get("/receipts/{receipt_number:path}/download")
+async def download_receipt_by_number(
+    receipt_number: str,
+    db: DBSession,
+    inline: bool = Query(default=False),
+    current_user: OptionalUser = None,
+):
+    """Download receipt PDF directly using receipt number (e.g. JSSG-FEE-26-27-0001 or JSSG/DON/26-27/0001)."""
+    # Normalize hyphens back to slashes if sent as URL path slug
+    clean_number = receipt_number.replace("-", "/") if "/" not in receipt_number and receipt_number.count("-") >= 3 else receipt_number
+
+    service = PaymentService(db)
+    receipt = await service.receipt_service.get_by_receipt_number(clean_number)
+    if receipt is None:
+        # Try finding with original receipt_number
+        receipt = await service.receipt_service.get_by_receipt_number(receipt_number)
+    if receipt is None:
+        raise NotFoundException("Receipt", receipt_number)
+
+    pdf_bytes, filename = await service.receipt_service.get_receipt_pdf_bytes(receipt)
+    disposition = "inline" if inline else "attachment"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "Content-Type": "application/pdf",
+            "Cache-Control": "private, max-age=3600",
+        },
+    )

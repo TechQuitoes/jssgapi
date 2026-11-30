@@ -86,6 +86,16 @@ class ContributionOrderRequest(BaseModel):
     event_id: UUID | None = Field(default=None, description="Optional event ID if contributing to a specific event")
     purpose: str | None = Field(default=None, max_length=255, description="Purpose or title of contribution")
     notes: str | None = Field(default=None, max_length=500, description="Optional donor notes or message")
+    donor_name: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Optional custom donor name (defaults to logged-in user / member profile)",
+    )
+    donor_phone: str | None = Field(
+        default=None,
+        max_length=30,
+        description="Optional custom donor phone (defaults to logged-in user phone)",
+    )
 
 
 class ContributionOrderResponse(BaseModel):
@@ -138,6 +148,7 @@ class ContributionHistoryItem(BaseModel):
     order_id: str
     transaction_id: str | None = None
     receipt_no: str | None = None
+    receipt_url: str | None = None
     amount: Decimal
     currency: str
     status: str

@@ -36,6 +36,7 @@ from app.models.notification import DeviceToken, Notification  # noqa: F401
 from app.models.otp_code import OtpCode  # noqa: F401
 from app.models.payment import Payment, PaymentTransaction  # noqa: F401
 from app.models.professional import ProfessionalInformation  # noqa: F401
+from app.models.receipt import Receipt, ReceiptCounter  # noqa: F401
 from app.models.trustee import Trustee  # noqa: F401
 from app.models.user import Permission, Role, RolePermission, User  # noqa: F401
 from app.models.webhook_event import WebhookEvent  # noqa: F401

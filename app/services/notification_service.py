@@ -372,12 +372,13 @@ async def create_payment_notification(
             notification_type = "CONTRIBUTION"
             default_link = "/admin/contributions"
         elif category == "group_payment":
-            member_push_title = "भुगतान प्राप्त हुआ"
-            member_push_body = f"आपका {amt_inr} का भुगतान सफलतापूर्वक प्राप्त हुआ, धन्यवाद!"
+            member_push_title = "वार्षिक शुल्क भुगतान प्राप्त हुआ"
+            member_push_body = f"आपका {amt_inr} का वार्षिक शुल्क सफलतापूर्वक प्राप्त हुआ, धन्यवाद!"
 
-            grp_str = f" - {group_name}" if group_name else ""
+            grp_str = f" ({group_name})" if group_name else ""
+            payer_str = f" - {donor_name}" if donor_name else ""
             admin_push_title = "नया भुगतान प्राप्त हुआ"
-            admin_push_body = f"{amt_inr} का नया भुगतान प्राप्त हुआ{grp_str}"
+            admin_push_body = f"{amt_inr} का नया भुगतान प्राप्त हुआ{payer_str}{grp_str}"
 
             notification_type = "GROUP_PAYMENT"
             default_link = "/admin/payments"

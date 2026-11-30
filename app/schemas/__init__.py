@@ -89,6 +89,7 @@ from app.schemas.professional import (  # noqa: F401
     ProfessionalInfoOut,
     ProfessionalInfoUpdate,
 )
+from app.schemas.receipt import ReceiptOut  # noqa: F401
 from app.schemas.search import (  # noqa: F401
     GroupSearchItemOut,
     SearchData,
