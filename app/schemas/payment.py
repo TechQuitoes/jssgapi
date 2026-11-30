@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.constants import PaymentStatus
 
@@ -163,6 +164,16 @@ class ContributionHistoryItem(BaseModel):
     notes: str | None = None
     paid_at: datetime | None = None
     created_at: datetime
+
+    @field_validator("notes", mode="before")
+    @classmethod
+    def coerce_notes_to_str(cls, v: Any) -> str | None:
+        if isinstance(v, str):
+            return v
+        if isinstance(v, dict):
+            val = v.get("notes") or v.get("purpose")
+            return str(val) if val and isinstance(val, (str, int, float)) else None
+        return None
 
 
 class ContributionManualRequest(BaseModel):

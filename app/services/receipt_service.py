@@ -134,7 +134,12 @@ class ReceiptService:
         if not purpose and meta.get("purpose"):
             purpose = meta.get("purpose")
         if not notes and meta.get("notes"):
-            notes = meta.get("notes")
+            raw_n = meta.get("notes")
+            if isinstance(raw_n, str):
+                notes = raw_n
+            elif isinstance(raw_n, dict):
+                n_v = raw_n.get("notes") or raw_n.get("purpose")
+                notes = str(n_v) if n_v and isinstance(n_v, (str, int, float)) else None
 
         # 5. Extract Payment Method and Transaction Reference
         payment_method = meta.get("payment_method")

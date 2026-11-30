@@ -2384,7 +2384,14 @@ class PaymentService:
                 try:
                     meta = json.loads(p.provider_metadata) if isinstance(p.provider_metadata, str) else p.provider_metadata
                     purpose = meta.get("purpose")
-                    notes = meta.get("notes")
+                    raw_notes = meta.get("notes")
+                    if isinstance(raw_notes, str):
+                        notes = raw_notes
+                    elif isinstance(raw_notes, dict):
+                        n_val = raw_notes.get("notes") or raw_notes.get("purpose")
+                        notes = str(n_val) if n_val and isinstance(n_val, (str, int, float)) else None
+                    else:
+                        notes = None
                     donor_name = meta.get("donor_name")
                     donor_phone = meta.get("donor_phone")
                     payment_method = meta.get("payment_method")
