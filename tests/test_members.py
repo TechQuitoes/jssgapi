@@ -319,3 +319,90 @@ def test_members_list_includes_group_name(client: TestClient, auth: dict):
     assert listing.status_code == 200, listing.text
     item = next(i for i in listing.json()["data"] if i["id"] == member["id"])
     assert item["group_name"] == group_name
+
+
+def test_super_admin_sees_pending_registration_immediately_and_notification(
+    client: TestClient, auth: dict
+) -> None:
+    """Registering with a group invalidates member cache and notifies Super Admin."""
+    group = client.post(
+        "/api/v1/groups",
+        json={
+            "name": f"Pending Reg Group {time.time_ns()}",
+            "city": "Indore",
+            "state": "Madhya Pradesh",
+        },
+        headers=auth,
+    )
+    assert group.status_code in (200, 201), group.text
+    group_id = group.json()["data"]["id"]
+
+    # Warm the Super Admin PENDING cache before registration.
+    warm_resp = client.get(
+        "/api/v1/members",
+        params={"status": "PENDING", "page": 1, "page_size": 100},
+        headers=auth,
+    )
+    assert warm_resp.status_code == 200, warm_resp.text
+
+    reg_phone = _next_phone()
+    reg_resp = client.post(
+        "/api/v1/auth/register",
+        json={
+            "full_name": "Pending Reg User",
+            "phone_number": reg_phone.removeprefix("+91"),
+            "password": PASSWORD,
+            "confirm_password": PASSWORD,
+            "group_id": group_id,
+        },
+    )
+    assert reg_resp.status_code == 200, reg_resp.text
+
+    # Immediately visible to Super Admin without group_id restriction.
+    pending_resp = client.get(
+        "/api/v1/members",
+        params={"status": "PENDING", "page": 1, "page_size": 100},
+        headers=auth,
+    )
+    assert pending_resp.status_code == 200, pending_resp.text
+    pending_items = pending_resp.json()["data"]
+    pending_member = next(
+        (m for m in pending_items if m.get("contact_phone") == reg_phone or m.get("phone") == reg_phone),
+        None,
+    )
+    assert pending_member is not None, "Newly registered pending member not visible to Super Admin"
+    assert pending_member["membership_status"] == "PENDING"
+    member_id = pending_member["id"]
+
+    # Super Admin receives an in-app notification in /api/v1/notifications.
+    notif_resp = client.get("/api/v1/notifications", headers=auth)
+    assert notif_resp.status_code == 200, notif_resp.text
+    notif_items = notif_resp.json()["data"]
+    assert any(
+        n.get("notification_type") == "MEMBER_REGISTRATION" and n.get("entity_id") == member_id
+        for n in notif_items
+    ), "Super Admin did not receive MEMBER_REGISTRATION notification"
+
+    # Approving invalidates both PENDING and APPROVED caches.
+    approve_resp = client.post(
+        f"/api/v1/members/{member_id}/approve",
+        json={"status": "APPROVED"},
+        headers=auth,
+    )
+    assert approve_resp.status_code == 200, approve_resp.text
+
+    after_pending = client.get(
+        "/api/v1/members",
+        params={"status": "PENDING", "page": 1, "page_size": 100},
+        headers=auth,
+    )
+    assert after_pending.status_code == 200
+    assert all(m["id"] != member_id for m in after_pending.json()["data"])
+
+    after_approved = client.get(
+        "/api/v1/members",
+        params={"status": "APPROVED", "page": 1, "page_size": 100},
+        headers=auth,
+    )
+    assert after_approved.status_code == 200
+    assert any(m["id"] == member_id for m in after_approved.json()["data"])

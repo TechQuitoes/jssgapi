@@ -229,6 +229,68 @@ class AuthService:
         )
         await self.session.flush()
 
+        from app.core.redis import invalidate_member_cache
+
+        await invalidate_member_cache()
+
+        try:
+            import json
+
+            from app.models.notification import Notification
+            from app.services.notification_service import (
+                get_admin_user_ids,
+                send_push_notification_to_users,
+            )
+
+            admin_ids = await get_admin_user_ids(
+                self.session, group_id=selected_group_id
+            )
+            group_label = selected_group.name if selected_group is not None else selected_group_name
+            notif_title = "New Member Registration"
+            notif_body = (
+                f"{full_name} ({verified_phone}) registered for {group_label} and is pending approval."
+                if group_label
+                else f"{full_name} ({verified_phone}) registered and is pending approval."
+            )
+            notif_payload = {
+                "type": "MEMBER_REGISTRATION",
+                "member_id": str(member.id),
+                "user_id": str(user.id),
+                "group_id": str(selected_group_id) if selected_group_id else None,
+            }
+            now_utc = datetime.now(UTC)
+            if admin_ids:
+                for admin_id in admin_ids:
+                    self.session.add(
+                        Notification(
+                            recipient_id=admin_id,
+                            title=notif_title,
+                            body=notif_body,
+                            data=json.dumps(notif_payload),
+                            notification_type="MEMBER_REGISTRATION",
+                            entity_type="member",
+                            entity_id=member.id,
+                            sent_at=now_utc,
+                        )
+                    )
+                await self.session.flush()
+                await send_push_notification_to_users(
+                    self.session,
+                    user_ids=admin_ids,
+                    title=notif_title,
+                    body=notif_body,
+                    data={
+                        "type": "MEMBER_REGISTRATION",
+                        "member_id": str(member.id),
+                        "user_id": str(user.id),
+                        "group_id": str(selected_group_id) if selected_group_id else "",
+                    },
+                )
+        except Exception as exc:
+            logger.warning(
+                "Failed to send member registration notification to admins: %s", exc
+            )
+
         return {
             "user": user,
             "message": "Your registration is pending approval by the Group Admin. Please wait for approval before logging in.",
