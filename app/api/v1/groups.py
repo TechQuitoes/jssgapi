@@ -213,9 +213,7 @@ async def _assign_default_group_admin(
     else:
         member.user_id = user.id
         member.membership_status = MemberStatus.APPROVED.value
-        member.is_post_holder = True
-        if not member.post_holder_title:
-            member.post_holder_title = "Group Admin"
+        memberships.mark_member_as_group_admin(member)
         if not member.group_id or member.group_id == group.id:
             member.group_id = group.id
             if member.profile_data is None:
@@ -229,6 +227,7 @@ async def _assign_default_group_admin(
             member.profile_data = prof
 
     await memberships.add_membership(db, member, group)
+    await memberships.sync_group_member_role(db, user.id, role.name, group_id=group.id)
     await AuditService(db).log(
         AuditAction.MEMBER_CREATE if is_new_user else AuditAction.GROUP_UPDATE,
         entity_type="member",
@@ -724,7 +723,10 @@ async def assign_group_admin(group_id: UUID, body: GroupAdminAssignment, db: DBS
     else:
         member.user_id = user.id
         member.membership_status = MemberStatus.APPROVED.value
+    if role.name == RoleName.GROUP_ADMIN.value:
+        memberships.mark_member_as_group_admin(member)
     await memberships.add_membership(db, member, group)
+    await memberships.sync_group_member_role(db, user.id, role.name, group_id=group_id)
 
     await AuditService(db).log(
         AuditAction.ROLE_CHANGE,
@@ -764,6 +766,10 @@ async def remove_group_admin(group_id: UUID, user_id: UUID, db: DBSession):
     user.group_id = None
     await db.flush()
     await db.refresh(user)
+    await memberships.sync_group_member_role(
+        db, user.id, RoleName.MEMBER.value, group_id=group_id
+    )
+    await memberships.clear_admin_post_holder_markers(db, user.id)
     await AuditService(db).log(
         AuditAction.ROLE_CHANGE,
         entity_type="user",

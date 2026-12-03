@@ -325,7 +325,18 @@ class GroupRepository(BaseRepository[SocialGroup]):
         )
         from app.core.constants import RoleName
         from app.models.user import Role, User
+        from app.services.member_group_service import (
+            clear_admin_post_holder_markers,
+            sync_group_member_role,
+        )
 
+        demoted_user_ids = list(
+            (
+                await self.session.execute(
+                    select(User.id).where(User.group_id == group.id)
+                )
+            ).scalars().all()
+        )
         member_role_id = (
             await self.session.execute(
                 select(Role.id).where(Role.name == RoleName.MEMBER.value)
@@ -337,6 +348,11 @@ class GroupRepository(BaseRepository[SocialGroup]):
                 .where(User.group_id == group.id)
                 .values(role_id=member_role_id, group_id=None)
             )
+        for uid in demoted_user_ids:
+            await sync_group_member_role(
+                self.session, uid, RoleName.MEMBER.value, group_id=group.id
+            )
+            await clear_admin_post_holder_markers(self.session, uid)
         await self.session.delete(group)
         await self.session.flush()
 
@@ -398,12 +414,9 @@ class GroupRepository(BaseRepository[SocialGroup]):
             return {}
 
         from app.core.constants import MemberStatus
-        from app.repositories.member_repository import trustee_role_filter
+        from app.repositories.member_repository import post_holder_filter
 
-        post_holder_filter = or_(
-            Member.is_post_holder.is_(True),
-            trustee_role_filter(),
-        )
+        pf = post_holder_filter()
 
         legacy_links = select(
             Member.group_id.label("group_id"),
@@ -412,7 +425,7 @@ class GroupRepository(BaseRepository[SocialGroup]):
             Member.is_deleted.is_(False),
             Member.membership_status == MemberStatus.APPROVED.value,
             Member.group_id.in_(group_ids),
-            post_holder_filter,
+            pf,
         )
 
         membership_links = (
@@ -426,7 +439,7 @@ class GroupRepository(BaseRepository[SocialGroup]):
                 Member.is_deleted.is_(False),
                 Member.membership_status == MemberStatus.APPROVED.value,
                 MemberGroupMembership.group_id.in_(group_ids),
-                post_holder_filter,
+                pf,
             )
         )
 

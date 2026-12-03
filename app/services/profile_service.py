@@ -8,7 +8,7 @@ from sqlalchemy import case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.core.constants import AuditAction
+from app.core.constants import AuditAction, resolve_role_name
 from app.core.exceptions import (
     AlreadyExistsException,
     ProfileNotFoundException,
@@ -18,7 +18,12 @@ from app.models.family import FamilyMember
 from app.models.member import Member
 from app.models.member_group import MemberGroupMembership
 from app.models.professional import ProfessionalInformation
-from app.models.user import User
+from app.models.user import Role, User
+from app.repositories.member_repository import (
+    TRUSTEE_ROLES,
+    is_admin_designation,
+    is_recognised_post_holder_designation,
+)
 from app.schemas.profile import ProfileGroupItem, ProfileOut
 from app.services.audit_service import AuditService
 from app.services.media_service import MediaService
@@ -345,6 +350,7 @@ class ProfileService:
         profile_data = dict(member.profile_data or {})
         values = _normalize_values(values)
         profile_data.update(values)
+        await self._sync_post_holder_from_designation(member, values, profile_data)
         member.profile_data = profile_data
         self._apply_member_fields(member, values)
         await self._sync_family_fields(member, values)
@@ -733,3 +739,51 @@ class ProfileService:
         for key, attribute in mapping.items():
             if key in values:
                 _set_string_value(target, attribute, values[key], 255)
+
+    async def _is_admin_member(self, member: Member) -> bool:
+        if member.user_id is None:
+            return False
+        role_name = (
+            await self.session.execute(
+                select(Role.name)
+                .join(User, User.role_id == Role.id)
+                .where(User.id == member.user_id, User.is_deleted.is_(False))
+            )
+        ).scalar_one_or_none()
+        return resolve_role_name(role_name) in TRUSTEE_ROLES
+
+    async def _sync_post_holder_from_designation(
+        self,
+        member: Member,
+        values: dict[str, str | None],
+        profile_data: dict[str, Any],
+    ) -> None:
+        if "group_designation" not in values:
+            return
+        raw_desig = values["group_designation"]
+        is_admin = await self._is_admin_member(member)
+
+        if is_admin_designation(raw_desig) and not is_admin:
+            values["group_designation"] = None
+            profile_data["group_designation"] = None
+            if (
+                is_admin_designation(member.post_holder_title)
+                or not member.post_holder_title
+            ):
+                member.post_holder_title = None
+                member.is_post_holder = False
+            return
+
+        if is_recognised_post_holder_designation(raw_desig):
+            assert raw_desig is not None
+            member.is_post_holder = True
+            member.post_holder_title = raw_desig.strip()
+            return
+
+        if is_admin:
+            member.is_post_holder = True
+            if not raw_desig and not is_admin_designation(member.post_holder_title):
+                member.post_holder_title = None
+        else:
+            member.is_post_holder = False
+            member.post_holder_title = None

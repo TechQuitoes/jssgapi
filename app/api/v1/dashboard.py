@@ -11,7 +11,7 @@ from app.models.group import SocialGroup
 from app.models.location import Location
 from app.models.member import Member
 from app.models.user import Role, User
-from app.repositories.member_repository import trustee_role_filter
+from app.repositories.member_repository import post_holder_filter
 from app.schemas.dashboard import DashboardStatisticsOut
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
@@ -70,10 +70,7 @@ async def get_dashboard_statistics(
         .where(
             Member.is_deleted.is_(False),
             Member.membership_status == MemberStatus.APPROVED.value,
-            or_(
-                Member.is_post_holder.is_(True),
-                trustee_role_filter(),
-            ),
+            post_holder_filter(),
         )
         .scalar_subquery()
     )

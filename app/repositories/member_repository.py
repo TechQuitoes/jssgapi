@@ -70,6 +70,38 @@ POST_HOLDER_DESIGNATIONS = frozenset(
     }
 )
 
+#: Titles that represent an admin login role rather than an independent office.
+#: A member carrying one of these is only a post holder while their linked user
+#: account still carries ``GROUP_ADMIN`` or ``SUPER_ADMIN``.
+ADMIN_POST_HOLDER_TITLES = frozenset(
+    {
+        "group admin",
+        "group_admin",
+        "groupadmin",
+        "admin",
+        "super admin",
+        "super_admin",
+        "superadmin",
+    }
+)
+
+
+def normalize_designation_key(value: str | None) -> str:
+    """Fold a designation or title to single-spaced trimmed lowercase text."""
+    return " ".join((value or "").strip().lower().split())
+
+
+def is_admin_designation(value: str | None) -> bool:
+    """True when ``value`` is an admin-role label like ``Group Admin`` or ``GROUP_ADMIN``."""
+    key = normalize_designation_key(value)
+    return bool(key and key in ADMIN_POST_HOLDER_TITLES)
+
+
+def is_recognised_post_holder_designation(value: str | None) -> bool:
+    """True when ``value`` is one of :data:`POST_HOLDER_DESIGNATIONS`."""
+    key = normalize_designation_key(value)
+    return bool(key and key in POST_HOLDER_DESIGNATIONS)
+
 
 def _normalized_designation(column):
     """A designation column folded to trimmed, single-spaced lowercase text."""
@@ -130,6 +162,28 @@ def trustee_role_filter(role: RoleName | None = None):
     if role is not None:
         return role_condition
     return or_(role_condition, post_holder_designation_filter())
+
+
+def post_holder_filter(role: RoleName | None = None):
+    """Canonical SQL filter for post holders across trustee, group, and dashboard queries.
+
+    When ``role`` is provided, restricts to users holding that administrator role.
+    Otherwise matches members who qualify via ``trustee_role_filter()`` OR carry a
+    non-admin ``post_holder_title`` with ``is_post_holder = True``. Admin-only titles
+    such as ``Group Admin`` never qualify a member whose user role is no longer an
+    administrator.
+    """
+    if role is not None:
+        return trustee_role_filter(role)
+
+    non_admin_post_holder = and_(
+        Member.is_post_holder.is_(True),
+        func.btrim(func.coalesce(Member.post_holder_title, ""), _TRIM_CHARS) != "",
+        ~_normalized_designation(
+            func.coalesce(Member.post_holder_title, "")
+        ).in_(ADMIN_POST_HOLDER_TITLES),
+    )
+    return or_(non_admin_post_holder, trustee_role_filter())
 
 
 def member_group_filter(group_id):
@@ -608,7 +662,7 @@ class MemberRepository(BaseRepository[Member]):
         if group_name:
             stmt = stmt.where(group_name_filter(group_name))
         if trustee_only:
-            stmt = stmt.where(trustee_role_filter())
+            stmt = stmt.where(post_holder_filter())
         if (designation or "").strip():
             stmt = stmt.where(designation_filter(designation.strip()))
 

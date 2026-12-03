@@ -11,13 +11,19 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
+from app.core.constants import RoleName
 from app.core.exceptions import ForbiddenException
 from app.models.group import SocialGroup
 from app.models.member import Member
 from app.models.member_group import GroupMember, MemberGroupMembership
+from app.repositories.member_repository import (
+    is_admin_designation,
+    is_recognised_post_holder_designation,
+)
 from app.services.group_id_service import assign_member_id
 
 
@@ -286,4 +292,80 @@ async def detach_member(db: AsyncSession, member: Member) -> None:
         prof = dict(member.profile_data)
         prof.pop("social_group_name", None)
         member.profile_data = prof
+
+
+async def sync_group_member_role(
+    db: AsyncSession,
+    user_id: UUID,
+    role_name: str,
+    *,
+    group_id: UUID | None = None,
+) -> None:
+    """Keep ``group_members.role`` aligned when a user's admin role changes."""
+    stmt = update(GroupMember).where(GroupMember.user_id == user_id)
+    if group_id is not None:
+        stmt = stmt.where(GroupMember.group_id == group_id)
+    else:
+        stmt = stmt.where(GroupMember.role == RoleName.GROUP_ADMIN.value)
+    await db.execute(stmt.values(role=role_name))
+
+
+def mark_member_as_group_admin(member: Member) -> None:
+    """Ensure a promoted Group Admin's member record carries post-holder metadata."""
+    member.is_post_holder = True
+    if not member.post_holder_title:
+        member.post_holder_title = "Group Admin"
+
+
+async def clear_admin_post_holder_markers(db: AsyncSession, user_id: UUID) -> None:
+    """Clear stale Group Admin post-holder markers when a user is demoted.
+
+    Preserves non-admin office titles (such as President or Secretary) so a
+    member who also holds a board office keeps their office title.
+    """
+    result = await db.execute(
+        select(Member)
+        .where(Member.user_id == user_id, Member.is_deleted.is_(False))
+        .options(selectinload(Member.professional_info))
+    )
+    for member in result.scalars().all():
+        changed = False
+
+        profile_data = dict(member.profile_data or {})
+        prof_desig = profile_data.get("group_designation")
+        if isinstance(prof_desig, str) and is_admin_designation(prof_desig):
+            profile_data["group_designation"] = None
+            member.profile_data = profile_data
+            changed = True
+
+        for prof in member.professional_info:
+            if is_admin_designation(prof.designation):
+                prof.designation = None
+                changed = True
+            if is_admin_designation(getattr(prof, "designation_hi", None)):
+                prof.designation_hi = None
+                changed = True
+
+        if is_admin_designation(member.post_holder_title):
+            member.post_holder_title = None
+            changed = True
+
+        remaining_prof_desig = (member.profile_data or {}).get("group_designation")
+        has_office_desig = is_recognised_post_holder_designation(
+            remaining_prof_desig if isinstance(remaining_prof_desig, str) else None
+        ) or any(
+            is_recognised_post_holder_designation(p.designation)
+            for p in member.professional_info
+        )
+        has_non_admin_title = bool(
+            member.post_holder_title
+            and member.post_holder_title.strip()
+            and not is_admin_designation(member.post_holder_title)
+        )
+        if member.is_post_holder and not has_non_admin_title and not has_office_desig:
+            member.is_post_holder = False
+            changed = True
+
+        if changed:
+            await db.flush()
 

@@ -27,8 +27,9 @@ from app.repositories.member_repository import (
     TRUSTEE_ROLES,
     MemberRepository,
     designation_filter,
+    is_admin_designation,
     member_group_filter,
-    trustee_role_filter,
+    post_holder_filter,
 )
 from app.repositories.trustee_repository import TrusteeRepository
 from app.schemas.trustee import (
@@ -107,12 +108,7 @@ async def _trustee_listing(
             if is_current
             else Member.membership_status != current
         )
-    stmt = stmt.where(
-        or_(
-            Member.is_post_holder.is_(True),
-            trustee_role_filter(resolved_role),
-        )
-    )
+    stmt = stmt.where(post_holder_filter(resolved_role))
     if (designation or "").strip():
         stmt = stmt.where(designation_filter(designation.strip()))
     if query:
@@ -314,7 +310,15 @@ def _member_trustee_out(member: Member, profiles: ProfileService) -> MemberTrust
     if group is not None and group.is_deleted:
         group = None
     role = _member_trustee_role(member)
-    designation = member.post_holder_title or (profile.group_designation or "").strip()
+    raw_title = (member.post_holder_title or "").strip()
+    raw_prof_desig = (profile.group_designation or "").strip()
+    if role is None:
+        # Never expose stale admin-role labels for non-admin users.
+        if is_admin_designation(raw_title):
+            raw_title = ""
+        if is_admin_designation(raw_prof_desig):
+            raw_prof_desig = ""
+    designation = raw_title or raw_prof_desig
     return MemberTrusteeOut(
         id=member.id,
         member_id=member.id,
@@ -324,10 +328,10 @@ def _member_trustee_out(member: Member, profiles: ProfileService) -> MemberTrust
         last_name=member.last_name,
         full_name=profile.full_name or "",
         role=role,
-        is_post_holder=member.is_post_holder,
-        post_holder_title=member.post_holder_title,
+        is_post_holder=bool(member.is_post_holder and (role is not None or designation)),
+        post_holder_title=raw_title or None,
         # The tag is the role when the member has no board designation to show.
-        designation=member.post_holder_title or designation or (role or ""),
+        designation=designation or (role or ""),
         contact_email=member.contact_email,
         contact_phone=member.contact_phone,
         profile_photo_url=member.profile_photo_url,

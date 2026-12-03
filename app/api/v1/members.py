@@ -33,11 +33,14 @@ from app.services.group_id_service import assign_member_id
 from app.utils.validators import normalize_phone_number, validate_password
 from app.repositories.member_repository import (
     MEMBER_PROFILE_LOADS,
+    TRUSTEE_ROLES,
     MemberRepository,
     designation_filter,
     group_name_filter,
+    is_admin_designation,
+    is_recognised_post_holder_designation,
     member_group_filter,
-    trustee_role_filter,
+    post_holder_filter,
 )
 from app.schemas.member import (
     MemberApproveRequest,
@@ -112,8 +115,29 @@ def _member_list_item(member: Member, profiles: ProfileService) -> MemberListIte
         merged["member_dob"] = merged["date_of_birth"]
     merged["member_id"] = member.id
     merged["status"] = member.membership_status
-    merged["is_post_holder"] = member.is_post_holder
-    merged["post_holder_title"] = member.post_holder_title
+    is_admin_account = bool(
+        member.user is not None
+        and getattr(member.user, "role", None) is not None
+        and resolve_role_name(member.user.role.name) in TRUSTEE_ROLES
+    )
+    post_title = member.post_holder_title
+    prof_desig = merged.get("group_designation")
+    if not is_admin_account:
+        if is_admin_designation(post_title):
+            post_title = None
+        if isinstance(prof_desig, str) and is_admin_designation(prof_desig):
+            merged["group_designation"] = None
+            prof_desig = None
+    has_valid_office = bool(
+        (post_title and post_title.strip())
+        or is_recognised_post_holder_designation(
+            prof_desig if isinstance(prof_desig, str) else None
+        )
+    )
+    merged["is_post_holder"] = bool(
+        member.is_post_holder and (is_admin_account or has_valid_office)
+    )
+    merged["post_holder_title"] = post_title
     if not merged.get("phone_number"):
         merged["phone_number"] = member.contact_phone
     if not merged.get("email"):
@@ -388,7 +412,7 @@ async def list_members(
     # The post-holder listing is the member listing narrowed to administrator
     # roles and recognised post-holder designations, so the two never drift apart.
     if trustee_only:
-        stmt = stmt.where(trustee_role_filter())
+        stmt = stmt.where(post_holder_filter())
     if (designation or "").strip():
         stmt = stmt.where(designation_filter(designation.strip()))
     if scope.member_id is not None and scope.group_id is None:
@@ -517,6 +541,8 @@ async def create_member(body: MemberCreate, current_user: CurrentUser, db: DBSes
     )
     await db.flush()
     await invalidate_member_cache()
+    if "group_designation" in body.model_fields_set:
+        await invalidate_group_cache()
     return created(
         "Member created successfully",
         _member_list_item(await _reload_member(db, member.id), profiles),
@@ -746,6 +772,8 @@ async def update_member(
     )
     await db.flush()
     await invalidate_member_cache()
+    if "group_designation" in body.model_fields_set:
+        await invalidate_group_cache()
     # `updated_at` is a server-side onupdate column, so it is expired after the
     # flush and reading it would trigger lazy IO outside the async context -
     # reload before serializing.

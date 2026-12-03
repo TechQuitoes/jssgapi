@@ -12,10 +12,10 @@ from app.core.exceptions import (
     NotFoundException,
 )
 from app.core.permissions import Permission
+from app.core.redis import invalidate_group_cache, invalidate_member_cache
 from app.core.responses import created, ok, paginated
 from app.core.security import hash_password
 from app.dependencies import CurrentUser, DBSession, require_permission
-from app.models.member_group import GroupMember
 from app.models.user import Role, User
 from app.repositories.group_repository import GroupRepository
 from app.repositories.member_repository import MemberRepository
@@ -180,28 +180,17 @@ async def change_user_role(
         if member is not None and not member.is_deleted:
             await memberships.add_membership(db, member, group)
             member.group_id = group.id
+            memberships.mark_member_as_group_admin(member)
 
-        existing_gm = (await db.execute(
-            select(GroupMember).where(
-                GroupMember.user_id == user.id,
-                GroupMember.group_id == group.id,
-            )
-        )).scalar_one_or_none()
-        if existing_gm:
-            existing_gm.role = RoleName.GROUP_ADMIN.value
+        await memberships.sync_group_member_role(
+            db, user.id, RoleName.GROUP_ADMIN.value, group_id=group.id
+        )
     else:
         # A role with no group (MEMBER, SUPER_ADMIN) must not keep a stale scope.
-        old_group_id = user.group_id
         user.group_id = None
-        if old_group_id:
-            existing_gm = (await db.execute(
-                select(GroupMember).where(
-                    GroupMember.user_id == user.id,
-                    GroupMember.group_id == old_group_id,
-                )
-            )).scalar_one_or_none()
-            if existing_gm:
-                existing_gm.role = RoleName.MEMBER.value
+        await memberships.sync_group_member_role(db, user.id, RoleName.MEMBER.value)
+        if role.name == RoleName.MEMBER.value:
+            await memberships.clear_admin_post_holder_markers(db, user.id)
 
     if user.id == current_user.id and role.name != RoleName.SUPER_ADMIN.value:
         raise BadRequestException("You cannot remove your own administrator role")
@@ -215,6 +204,8 @@ async def change_user_role(
         entity_id=user.id,
         details={"role": role.name, "group_id": str(user.group_id)},
     )
+    await invalidate_group_cache()
+    await invalidate_member_cache()
     return ok("User role updated successfully", UserOut.model_validate(user))
 
 

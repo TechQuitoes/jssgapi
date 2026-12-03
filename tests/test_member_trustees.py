@@ -588,3 +588,154 @@ def test_the_trustee_listing_is_group_scoped(client: TestClient):
             )
             session.commit()
         engine.dispose()
+
+
+def test_removing_group_admin_clears_post_holder_markers_and_trustee_entry(
+    client: TestClient, auth: dict
+):
+    """Demoting a Group Admin via DELETE /groups/{id}/admins/{user_id} clears stale admin labels."""
+    group_id = _create_group(client, auth)
+    user_id = _create_user("MEMBER", group_id=None)
+    member = _create_member(client, auth, user_id=user_id, group_id=group_id)
+
+    assign_resp = client.post(
+        f"/api/v1/groups/{group_id}/admins",
+        json={"user_id": user_id, "role_name": "GROUP_ADMIN"},
+        headers=auth,
+    )
+    assert assign_resp.status_code == 200, assign_resp.text
+    assert member["id"] in _trustee_ids(client, auth)
+
+    remove_resp = client.delete(
+        f"/api/v1/groups/{group_id}/admins/{user_id}",
+        headers=auth,
+    )
+    assert remove_resp.status_code == 200, remove_resp.text
+
+    assert member["id"] not in _trustee_ids(client, auth)
+    detail = client.get(f"/api/v1/members/{member['id']}", headers=auth)
+    assert detail.status_code == 200, detail.text
+    data = detail.json()["data"]
+    assert data["is_post_holder"] is False
+    assert data["post_holder_title"] is None
+    assert data["group_designation"] is None
+
+
+def test_demoting_via_user_role_endpoint_clears_admin_title_but_keeps_office_title(
+    client: TestClient, auth: dict
+):
+    """PATCH /users/{id}/role clears Group Admin markers, while preserving real office titles."""
+    group_id = _create_group(client, auth)
+    admin_only_user = _create_user("MEMBER")
+    admin_only_member = _create_member(
+        client, auth, user_id=admin_only_user, group_id=group_id
+    )
+
+    resp = client.patch(
+        f"/api/v1/users/{admin_only_user}/role",
+        json={"role_name": "GROUP_ADMIN", "group_id": group_id},
+        headers=auth,
+    )
+    assert resp.status_code == 200, resp.text
+    assert admin_only_member["id"] in _trustee_ids(client, auth)
+
+    demote = client.patch(
+        f"/api/v1/users/{admin_only_user}/role",
+        json={"role_name": "MEMBER"},
+        headers=auth,
+    )
+    assert demote.status_code == 200, demote.text
+    assert admin_only_member["id"] not in _trustee_ids(client, auth)
+
+    # Now test a Group Admin who also holds an independent office (President).
+    office_user = _create_user("GROUP_ADMIN", group_id=group_id)
+    office_member = _create_member(
+        client,
+        auth,
+        user_id=office_user,
+        group_id=group_id,
+        group_designation="President",
+    )
+    demote_office = client.patch(
+        f"/api/v1/users/{office_user}/role",
+        json={"role_name": "MEMBER"},
+        headers=auth,
+    )
+    assert demote_office.status_code == 200, demote_office.text
+    items = _trustee_items(client, auth)
+    assert office_member["id"] in items
+    assert items[office_member["id"]]["designation"] == "President"
+    assert items[office_member["id"]]["role"] is None
+
+
+def test_stale_admin_post_holder_columns_never_surface_for_member_role(
+    client: TestClient, auth: dict
+):
+    """Even if stale Group Admin columns exist in DB, a MEMBER is never returned as Group Admin."""
+    group_id = _create_group(client, auth)
+    member = _create_role_member(client, auth, "MEMBER", group_id=group_id)
+
+    engine = create_engine(_psycopg_url(), poolclass=NullPool)
+    try:
+        with Session(engine) as session:
+            db_member = session.get(Member, UUID(member["id"]))
+            assert db_member is not None
+            db_member.is_post_holder = True
+            db_member.post_holder_title = "Group Admin"
+            db_member.profile_data = {
+                **(db_member.profile_data or {}),
+                "group_designation": "GROUP_ADMIN",
+            }
+            session.commit()
+    finally:
+        engine.dispose()
+
+    assert member["id"] not in _trustee_ids(client, auth)
+    detail = client.get(f"/api/v1/members/{member['id']}", headers=auth)
+    assert detail.status_code == 200, detail.text
+    data = detail.json()["data"]
+    assert data["is_post_holder"] is False
+    assert data["post_holder_title"] is None
+    assert data["group_designation"] is None
+
+
+def test_clearing_and_setting_group_designation_syncs_post_holder_columns(
+    client: TestClient, auth: dict
+):
+    """Clearing group_designation clears is_post_holder, and GROUP_ADMIN text is rejected for MEMBERs."""
+    group_id = _create_group(client, auth)
+    member = _create_role_member(client, auth, "MEMBER", group_id=group_id)
+
+    # Assigning a recognised office marks the member as a post holder.
+    set_office = client.patch(
+        f"/api/v1/members/{member['id']}",
+        json={"group_designation": "Secretary"},
+        headers=auth,
+    )
+    assert set_office.status_code == 200, set_office.text
+    assert set_office.json()["data"]["is_post_holder"] is True
+    assert set_office.json()["data"]["post_holder_title"] == "Secretary"
+    assert member["id"] in _trustee_ids(client, auth)
+
+    # Clearing group_designation clears is_post_holder and post_holder_title too.
+    clear_office = client.patch(
+        f"/api/v1/members/{member['id']}",
+        json={"group_designation": None},
+        headers=auth,
+    )
+    assert clear_office.status_code == 200, clear_office.text
+    assert clear_office.json()["data"]["is_post_holder"] is False
+    assert clear_office.json()["data"]["post_holder_title"] is None
+    assert member["id"] not in _trustee_ids(client, auth)
+
+    # Writing GROUP_ADMIN into free-text group_designation on a MEMBER must not promote them.
+    fake_admin = client.patch(
+        f"/api/v1/members/{member['id']}",
+        json={"group_designation": "GROUP_ADMIN"},
+        headers=auth,
+    )
+    assert fake_admin.status_code == 200, fake_admin.text
+    assert fake_admin.json()["data"]["is_post_holder"] is False
+    assert fake_admin.json()["data"]["post_holder_title"] is None
+    assert fake_admin.json()["data"]["group_designation"] is None
+    assert member["id"] not in _trustee_ids(client, auth)
