@@ -760,7 +760,7 @@ def test_query_pending_members_and_approval_workflow(client):
     assert gm_match["user_id"] is not None
     assert gm_match["status"] == "PENDING"
 
-    # 2. Reject member via POST /api/v1/members/{member_id}/approve
+    # 2. Reject member via POST /api/v1/members/{member_id}/approve -> hard-deletes record
     reject_resp = client.post(
         f"/api/v1/members/{member_id}/approve",
         headers=headers,
@@ -770,23 +770,49 @@ def test_query_pending_members_and_approval_workflow(client):
     assert reject_resp.json()["data"]["membership_status"] == "REJECTED"
     assert reject_resp.json()["data"]["rejection_reason"] == "Missing documents"
 
-    # Verify user account is inactive
+    # Verify both member and user records are completely deleted from DB
     engine = create_engine(_psycopg_url(), poolclass=NullPool)
     with engine.connect() as conn:
-        is_active = conn.execute(select(User.is_active).where(User.phone_number == phone)).scalar_one()
-        assert is_active is False
+        user_row = conn.execute(select(User.id).where(User.phone_number == phone)).scalar_one_or_none()
+        member_row = conn.execute(select(Member.id).where(Member.id == member_id)).scalar_one_or_none()
+        assert user_row is None
+        assert member_row is None
     engine.dispose()
 
-    # Login must fail with 403
+    # Login must fail because the rejected account was deleted
     login_fail = client.post(
         "/api/v1/auth/login",
         json={"phone_number": phone, "password": "V3ryStr0ng!Pass"},
     )
-    assert login_fail.status_code == 403
+    assert login_fail.status_code == 401
 
-    # 3. Approve member via POST /api/v1/members/{member_id}/approve
+    # Member must not appear in directory or group members listing
+    all_members_resp = client.get(f"/api/v1/members?group_id={gid}", headers=headers)
+    assert all_members_resp.status_code == 200
+    assert all(m["id"] != member_id for m in all_members_resp.json()["data"])
+
+    # 3. Re-register with the same phone & email and approve via POST /api/v1/members/{member_id}/approve
+    re_reg = client.post(
+        "/api/v1/auth/register",
+        json={
+            "full_name": "Approve Me",
+            "email": email,
+            "password": "V3ryStr0ng!Pass",
+            "phone_number": phone.removeprefix("+91"),
+            "confirm_password": "V3ryStr0ng!Pass",
+            "group_id": gid,
+        },
+    )
+    assert re_reg.status_code == 200, re_reg.text
+
+    resp2 = client.get(f"/api/v1/members?group_id={gid}&status=PENDING", headers=headers)
+    assert resp2.status_code == 200
+    new_match = next((item for item in resp2.json()["data"] if item.get("phone_number") == phone), None)
+    assert new_match is not None
+    new_member_id = new_match["member_id"]
+
     approve_resp = client.post(
-        f"/api/v1/members/{member_id}/approve",
+        f"/api/v1/members/{new_member_id}/approve",
         headers=headers,
         json={"status": "APPROVED"},
     )

@@ -7,12 +7,15 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 
 from app.core.constants import AuditAction, RoleName, resolve_role_name
-from app.core.exceptions import ForbiddenException, NotFoundException
+from app.core.exceptions import BadRequestException, ForbiddenException, NotFoundException
+from app.core.redis import invalidate_group_cache, invalidate_member_cache
 from app.core.responses import ok, paginated
 from app.dependencies import CurrentUser, DBSession
+from app.models.member import Member
 from app.models.user import Role, User
 from app.schemas.guest import GuestApproveRequest, GuestOut
 from app.services.audit_service import AuditService
+from app.services.member_deletion_service import hard_delete_rejected_account
 from app.services.notification_service import send_push_notification_to_user
 
 router = APIRouter(prefix="/guests", tags=["Guests"])
@@ -128,45 +131,86 @@ async def approve_guest(
     if user_role is not RoleName.GUEST:
         raise ForbiddenException("This user is not a Guest account.")
 
-    is_approve = body.status.strip().upper() == "APPROVED"
-    user.is_active = is_approve
+    status_value = body.status.strip().upper()
+    if status_value not in ("APPROVED", "REJECTED"):
+        raise BadRequestException("Status must be APPROVED or REJECTED")
+
+    if status_value == "REJECTED":
+        snapshot = GuestOut(
+            id=user.id,
+            full_name=user.full_name,
+            phone_number=user.phone_number,
+            email=user.email,
+            is_active=False,
+            status="REJECTED",
+            role="GUEST",
+            tag="GUEST",
+            created_at=user.created_at,
+            updated_at=user.updated_at,
+            last_login_at=user.last_login_at,
+        ).model_dump(mode="json")
+
+        await AuditService(db).log(
+            AuditAction.MEMBER_REJECT,
+            user_id=current_user.id,
+            entity_type="guest",
+            entity_id=user.id,
+            details={
+                "status": "REJECTED",
+                "reason": body.rejection_reason,
+                "deleted": True,
+            },
+        )
+        linked_member = (
+            await db.execute(select(Member).where(Member.user_id == user.id))
+        ).scalar_one_or_none()
+        await hard_delete_rejected_account(
+            db,
+            member=linked_member,
+            user=user,
+            actor_user_id=current_user.id,
+        )
+        await invalidate_member_cache()
+        await invalidate_group_cache()
+        return ok("Guest rejected and deleted successfully", snapshot)
+
+    user.is_active = True
     await db.flush()
     await db.refresh(user)
 
-    action = AuditAction.MEMBER_APPROVE if is_approve else AuditAction.MEMBER_REJECT
     await AuditService(db).log(
-        action,
+        AuditAction.MEMBER_APPROVE,
         user_id=current_user.id,
         entity_type="guest",
         entity_id=user.id,
         details={
-            "status": "APPROVED" if is_approve else "REJECTED",
+            "status": "APPROVED",
             "reason": body.rejection_reason,
         },
     )
 
-    if is_approve:
-        try:
-            await send_push_notification_to_user(
-                db,
-                user_id=user.id,
-                title="Guest Account Approved",
-                body="Your Guest account has been approved by Super Admin. You can now log in.",
-                data={"type": "GUEST_APPROVED"},
-            )
-        except Exception:
-            pass
+    try:
+        await send_push_notification_to_user(
+            db,
+            user_id=user.id,
+            title="Guest Account Approved",
+            body="Your Guest account has been approved by Super Admin. You can now log in.",
+            data={"type": "GUEST_APPROVED"},
+        )
+    except Exception:
+        pass
 
-    status_str = "approved" if is_approve else "rejected"
+    await invalidate_member_cache()
+    await invalidate_group_cache()
     return ok(
-        f"Guest {status_str} successfully",
+        "Guest approved successfully",
         GuestOut(
             id=user.id,
             full_name=user.full_name,
             phone_number=user.phone_number,
             email=user.email,
             is_active=user.is_active,
-            status="APPROVED" if user.is_active else "PENDING",
+            status="APPROVED",
             role="GUEST",
             tag="GUEST",
             created_at=user.created_at,

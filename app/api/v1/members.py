@@ -48,6 +48,7 @@ from app.schemas.member import (
 )
 from app.services import member_group_service as memberships
 from app.services.audit_service import AuditService
+from app.services.member_deletion_service import hard_delete_rejected_account
 from app.services.member_photo_service import SLOTS, MemberPhotoService
 from app.services.profile_service import ProfileService
 from app.utils.file_upload import MAX_IMAGE_SIZE
@@ -897,9 +898,33 @@ async def approve_member(
     else:
         await assert_member_access(db, current_user, member)
 
+    if body.status == MemberStatus.REJECTED:
+        member = await _reload_member(db, member.id)
+        member.membership_status = MemberStatus.REJECTED.value
+        member.rejection_reason = body.rejection_reason
+        if member.user is not None:
+            member.user.is_active = False
+        snapshot = _member_out(member)
+
+        await AuditService(db).log(
+            AuditAction.MEMBER_REJECT,
+            user_id=current_user.id,
+            entity_type="member",
+            entity_id=member.id,
+            details={"reason": body.rejection_reason, "deleted": True},
+        )
+        await hard_delete_rejected_account(
+            db,
+            member=member,
+            user=member.user,
+            actor_user_id=current_user.id,
+        )
+        await invalidate_member_cache()
+        await invalidate_group_cache()
+        return ok("Member rejected and deleted successfully", snapshot)
+
     if body.status in (
         MemberStatus.APPROVED,
-        MemberStatus.REJECTED,
         MemberStatus.BLOCKED,
     ):
         member.membership_status = body.status.value
@@ -925,8 +950,6 @@ async def approve_member(
         action = (
             AuditAction.MEMBER_APPROVE
             if body.status == MemberStatus.APPROVED
-            else AuditAction.MEMBER_REJECT
-            if body.status == MemberStatus.REJECTED
             else AuditAction.MEMBER_BLOCK
         )
         await AuditService(db).log(

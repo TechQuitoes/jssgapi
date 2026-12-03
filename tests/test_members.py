@@ -11,6 +11,10 @@ from sqlalchemy.pool import NullPool
 from app.config import get_settings
 from app.core.security import hash_password
 from app.main import app
+from app.models.family import FamilyMember
+from app.models.member import Member
+from app.models.member_group import MemberGroupMembership
+from app.models.notification import Notification
 from app.models.user import Role, User
 from app.services.profile_service import PROFILE_FIELDS
 
@@ -406,3 +410,117 @@ def test_super_admin_sees_pending_registration_immediately_and_notification(
     )
     assert after_approved.status_code == 200
     assert any(m["id"] == member_id for m in after_approved.json()["data"])
+
+
+def test_rejecting_member_hard_deletes_all_records(
+    client: TestClient, auth: dict
+) -> None:
+    """Rejecting a member removes Member, User, family, membership, and notifications."""
+    group = client.post(
+        "/api/v1/groups",
+        json={
+            "name": f"Reject Delete Group {time.time_ns()}",
+            "city": "Indore",
+            "state": "Madhya Pradesh",
+        },
+        headers=auth,
+    )
+    assert group.status_code in (200, 201), group.text
+    group_id = group.json()["data"]["id"]
+
+    reg_phone = _next_phone()
+    spouse_phone = _next_phone()
+    reg_resp = client.post(
+        "/api/v1/auth/register",
+        json={
+            "full_name": "Reject Delete User",
+            "phone_number": reg_phone.removeprefix("+91"),
+            "spouse_mobile": spouse_phone.removeprefix("+91"),
+            "password": PASSWORD,
+            "confirm_password": PASSWORD,
+            "group_id": group_id,
+        },
+    )
+    assert reg_resp.status_code == 200, reg_resp.text
+    user_id = reg_resp.json()["user"]["id"]
+
+    before_dir = client.get(
+        "/api/v1/members",
+        params={"group_id": group_id, "page": 1, "page_size": 100},
+        headers=auth,
+    )
+    assert before_dir.status_code == 200
+    total_before = before_dir.json()["pagination"]["total"]
+    target = next(
+        (m for m in before_dir.json()["data"] if m.get("contact_phone") == reg_phone or m.get("phone") == reg_phone),
+        None,
+    )
+    assert target is not None
+    member_id = target["id"]
+
+    reject_resp = client.post(
+        f"/api/v1/members/{member_id}/approve",
+        json={"status": "REJECTED", "rejection_reason": "Duplicate entry"},
+        headers=auth,
+    )
+    assert reject_resp.status_code == 200, reject_resp.text
+    assert reject_resp.json()["data"]["membership_status"] == "REJECTED"
+
+    # Directory listing and count must no longer include the rejected member.
+    after_dir = client.get(
+        "/api/v1/members",
+        params={"group_id": group_id, "page": 1, "page_size": 100},
+        headers=auth,
+    )
+    assert after_dir.status_code == 200
+    assert after_dir.json()["pagination"]["total"] == total_before - 1
+    assert all(m["id"] != member_id for m in after_dir.json()["data"])
+
+    # GET /members/{member_id} must return 404.
+    get_resp = client.get(f"/api/v1/members/{member_id}", headers=auth)
+    assert get_resp.status_code == 404
+
+    # Database must have zero leftover rows for this member/user.
+    engine = create_engine(_psycopg_url(), poolclass=NullPool)
+    with engine.connect() as conn:
+        assert conn.execute(select(Member.id).where(Member.id == member_id)).scalar_one_or_none() is None
+        assert conn.execute(select(User.id).where(User.id == user_id)).scalar_one_or_none() is None
+        assert conn.execute(select(FamilyMember.id).where(FamilyMember.member_id == member_id)).scalar_one_or_none() is None
+        assert conn.execute(select(MemberGroupMembership.id).where(MemberGroupMembership.member_id == member_id)).scalar_one_or_none() is None
+        assert conn.execute(
+            select(Notification.id).where(Notification.entity_type == "member", Notification.entity_id == member_id)
+        ).scalar_one_or_none() is None
+    engine.dispose()
+
+
+def test_rejecting_guest_hard_deletes_user(client: TestClient, auth: dict) -> None:
+    """Rejecting a guest deletes the User record completely."""
+    guest_phone = _next_phone()
+    reg_resp = client.post(
+        "/api/v1/auth/register-guest",
+        json={
+            "full_name": "Reject Guest User",
+            "phone_number": guest_phone.removeprefix("+91"),
+            "password": PASSWORD,
+            "confirm_password": PASSWORD,
+        },
+    )
+    assert reg_resp.status_code == 200, reg_resp.text
+    guest_id = reg_resp.json()["user"]["id"]
+
+    reject_resp = client.post(
+        f"/api/v1/guests/{guest_id}/approve",
+        json={"status": "REJECTED", "rejection_reason": "Not eligible"},
+        headers=auth,
+    )
+    assert reject_resp.status_code == 200, reject_resp.text
+    assert reject_resp.json()["data"]["status"] == "REJECTED"
+
+    list_resp = client.get("/api/v1/guests", headers=auth)
+    assert list_resp.status_code == 200
+    assert all(g["id"] != guest_id for g in list_resp.json()["data"])
+
+    engine = create_engine(_psycopg_url(), poolclass=NullPool)
+    with engine.connect() as conn:
+        assert conn.execute(select(User.id).where(User.id == guest_id)).scalar_one_or_none() is None
+    engine.dispose()
