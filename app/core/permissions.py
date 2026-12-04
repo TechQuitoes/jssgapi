@@ -60,6 +60,11 @@ class Permission:
     TRUSTEE_UPDATE = "trustee.update"
     TRUSTEE_DELETE = "trustee.delete"
 
+    FEDERATION_POST_HOLDER_READ = "federation_post_holder.read"
+    FEDERATION_POST_HOLDER_CREATE = "federation_post_holder.create"
+    FEDERATION_POST_HOLDER_UPDATE = "federation_post_holder.update"
+    FEDERATION_POST_HOLDER_DELETE = "federation_post_holder.delete"
+
     LOCATION_READ = "location.read"
     LOCATION_CREATE = "location.create"
     LOCATION_UPDATE = "location.update"
@@ -125,6 +130,10 @@ ROLE_PERMISSIONS: dict[RoleName, set[str]] = {
         Permission.TRUSTEE_CREATE,
         Permission.TRUSTEE_UPDATE,
         Permission.TRUSTEE_DELETE,
+        Permission.FEDERATION_POST_HOLDER_READ,
+        Permission.FEDERATION_POST_HOLDER_CREATE,
+        Permission.FEDERATION_POST_HOLDER_UPDATE,
+        Permission.FEDERATION_POST_HOLDER_DELETE,
         Permission.LOCATION_READ,
         Permission.LOCATION_CREATE,
         Permission.LOCATION_UPDATE,
@@ -176,6 +185,7 @@ ROLE_PERMISSIONS: dict[RoleName, set[str]] = {
         Permission.TRUSTEE_CREATE,
         Permission.TRUSTEE_UPDATE,
         Permission.TRUSTEE_DELETE,
+        Permission.FEDERATION_POST_HOLDER_READ,
         Permission.LOCATION_READ,
         Permission.EVENT_READ,
         Permission.EVENT_CREATE,
@@ -199,6 +209,7 @@ ROLE_PERMISSIONS: dict[RoleName, set[str]] = {
         Permission.MEMBER_READ,
         Permission.GROUP_READ,
         Permission.TRUSTEE_READ,
+        Permission.FEDERATION_POST_HOLDER_READ,
         Permission.LOCATION_READ,
         Permission.EVENT_READ,
         Permission.JAIN_TIRTH_READ,

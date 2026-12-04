@@ -10,6 +10,10 @@ from app.models.event import Event  # noqa: F401
 from app.models.event_group import EventGroup  # noqa: F401
 from app.models.event_image import EventImage  # noqa: F401
 from app.models.family import FamilyMember  # noqa: F401
+from app.models.federation_post_holder import (  # noqa: F401
+    FederationPostHolder,
+    FederationPostHolderMember,
+)
 from app.models.fee import Fee  # noqa: F401
 from app.models.geo import GeoCity, GeoDistrict, GeoState  # noqa: F401
 from app.models.group import (  # noqa: F401

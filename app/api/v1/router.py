@@ -9,6 +9,9 @@ from app.api.v1.celebrations import router as celebrations_router
 from app.api.v1.dashboard import router as dashboard_router
 from app.api.v1.events import router as events_router
 from app.api.v1.family import router as family_router
+from app.api.v1.federation_post_holders import (
+    router as federation_post_holders_router,
+)
 from app.api.v1.fees import router as fees_router
 from app.api.v1.geo import router as geo_router
 from app.api.v1.group_fees import router as group_fees_router
@@ -42,6 +45,7 @@ for resource_router in [
     search_router,
     celebrations_router,
     trustees_router,
+    federation_post_holders_router,
     jain_tirths_router,
     events_router,
     news_router,
