@@ -7,6 +7,7 @@ from sqlalchemy import String, and_, case, cast, func, or_, select
 from app.core.constants import AdvertisementStatus
 from app.models.advertisement import Advertisement
 from app.models.group import SocialGroup
+from app.models.payment import Payment
 from app.repositories.base_repository import BaseRepository
 from app.repositories.search_utils import (
     combine_token_search,
@@ -37,6 +38,14 @@ class AdvertisementRepository(BaseRepository[Advertisement]):
                 ),
             )
         )
+        payment_match = Advertisement.payment_id.in_(
+            select(Payment.id).where(
+                or_(
+                    ilike_contains(Payment.provider_reference, contains),
+                    ilike_contains(Payment.order_id, contains),
+                )
+            )
+        )
         conds = [
             ilike_contains(Advertisement.title, contains),
             ilike_contains(Advertisement.description, contains),
@@ -45,8 +54,10 @@ class AdvertisementRepository(BaseRepository[Advertisement]):
             ilike_contains(Advertisement.placement, contains),
             ilike_contains(Advertisement.status, contains),
             ilike_contains(Advertisement.target_url, contains),
+            ilike_contains(Advertisement.guest_plan_label, contains),
             ilike_prefix(cast(Advertisement.id, String), prefix),
             group_match,
+            payment_match,
         ]
         if is_valid_uuid(term):
             conds.append(Advertisement.id == UUID(term))

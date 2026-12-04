@@ -230,8 +230,8 @@ async def _serialize_payments_with_group_info(
         if not gname and p.provider_metadata:
             try:
                 meta = json.loads(p.provider_metadata) if isinstance(p.provider_metadata, str) else p.provider_metadata
-                donor = meta.get("donor_name")
-                purpose = meta.get("purpose")
+                donor = meta.get("donor_name") or meta.get("person_name")
+                purpose = meta.get("purpose") or meta.get("title")
                 if donor:
                     gname = f"{donor}"
                 elif purpose:

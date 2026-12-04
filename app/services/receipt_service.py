@@ -69,8 +69,19 @@ class ReceiptService:
 
         # 1. Determine Receipt Type and Series
         is_donation = payment.workflow == PaymentWorkflow.MEMBER_CONTRIBUTION.value
-        receipt_type = "DONATION" if is_donation else "FEE"
-        series = "DON" if is_donation else "FEE"
+        is_advertisement = payment.workflow in (
+            PaymentWorkflow.GUEST_ADVERTISEMENT.value,
+            PaymentWorkflow.ADVERTISEMENT_SUBSCRIPTION.value,
+        )
+        if is_donation:
+            receipt_type = "DONATION"
+            series = "DON"
+        elif is_advertisement:
+            receipt_type = "ADVERTISEMENT"
+            series = "ADV"
+        else:
+            receipt_type = "FEE"
+            series = "FEE"
 
         # 2. Determine Financial Year
         fy = None
@@ -127,12 +138,14 @@ class ReceiptService:
             except Exception:
                 meta = {}
 
-        if not payer_name and meta.get("donor_name"):
-            payer_name = meta.get("donor_name")
-        if not payer_phone and meta.get("donor_phone"):
-            payer_phone = meta.get("donor_phone")
-        if not purpose and meta.get("purpose"):
-            purpose = meta.get("purpose")
+        if not payer_name and (meta.get("donor_name") or meta.get("person_name")):
+            payer_name = meta.get("donor_name") or meta.get("person_name")
+        if not payer_phone and (meta.get("donor_phone") or meta.get("mobile_number")):
+            payer_phone = meta.get("donor_phone") or meta.get("mobile_number")
+        if not purpose and (meta.get("purpose") or meta.get("title")):
+            purpose = meta.get("purpose") or (
+                f"Advertisement: {meta.get('title')}" if meta.get("title") else None
+            )
         if not notes and meta.get("notes"):
             raw_n = meta.get("notes")
             if isinstance(raw_n, str):

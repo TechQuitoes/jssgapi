@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -69,6 +70,7 @@ class AdvertisementUpdate(BaseModel):
     target_url: str | None = None
     status: str | None = None
     is_active: bool | None = None
+    admin_notes: str | None = None
 
 
 class AdvertisementApproveRequest(BaseModel):
@@ -113,6 +115,14 @@ class AdvertisementOut(BaseModel):
     approved_by: UUID | None = None
     approved_at: datetime | None = None
     rejection_reason: str | None = None
+    advertiser_type: str = "GROUP"
+    guest_plan_id: UUID | None = None
+    guest_plan_label: str | None = None
+    submitted_at: datetime | None = None
+    admin_notes: str | None = None
+    paid_at: datetime | None = None
+    razorpay_order_id: str | None = None
+    razorpay_payment_id: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -155,9 +165,95 @@ class AdvertisementPaymentVerifyRequest(BaseModel):
 
 
 class AdvertisementManualPaymentRequest(BaseModel):
-    """Payload to record an offline payment (Cash/Cheque/Bank) or Waive payment."""
+    """Payload to record an offline payment (Cash/Cheque/Bank/UPI) or Waive payment."""
 
-    payment_method: str = Field(default="CASH", description="CASH, CHEQUE, BANK_TRANSFER, WAIVED")
+    payment_method: str = Field(
+        default="CASH", description="CASH, UPI, CHEQUE, BANK_TRANSFER, WAIVED"
+    )
     transaction_id: str | None = None
     notes: str | None = None
+    amount: Decimal | float | None = Field(
+        default=None, gt=0, description="Optional manual amount adjustment (Super Admin only)"
+    )
+    auto_approve: bool = Field(
+        default=True, description="Whether to immediately approve & activate the ad"
+    )
+
+
+class GuestAdPlanOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    label: str
+    description: str | None = None
+    duration_type: str = "MONTHS"
+    duration_value: int
+    months: int
+    price: Decimal
+    currency: str = "INR"
+    sort_order: int = 0
+    is_active: bool = True
+    is_default: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+
+class GuestAdPlanCreate(BaseModel):
+    label: str = Field(min_length=1, max_length=80)
+    description: str | None = None
+    duration_type: Literal["DAYS", "MONTHS"] = "MONTHS"
+    duration_value: int = Field(ge=1, le=3650)
+    price: Decimal = Field(gt=0)
+    currency: str = "INR"
+    sort_order: int = 0
+    is_active: bool = True
+    is_default: bool = False
+
+
+class GuestAdPlanUpdate(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = None
+    duration_type: Literal["DAYS", "MONTHS"] | None = None
+    duration_value: int | None = Field(default=None, ge=1, le=3650)
+    price: Decimal | None = Field(default=None, gt=0)
+    sort_order: int | None = None
+    is_active: bool | None = None
+    is_default: bool | None = None
+
+
+class GuestAdOrderPayload(BaseModel):
+    payment_id: UUID
+    order_id: str
+    razorpay_order_id: str
+    razorpay_key_id: str
+    amount: float
+    amount_in_paise: int
+    currency: str = "INR"
+    advertisement_id: UUID
+    title: str
+
+
+class GuestAdSubmitOut(BaseModel):
+    advertisement: AdvertisementOut
+    payment: GuestAdOrderPayload
+
+
+class GuestAdPaymentVerifyOut(BaseModel):
+    advertisement: AdvertisementOut
+    payment_status: str
+    transaction_id: str | None = None
+    receipt_url: str | None = None
+    show_approval_popup: bool = True
+    popup_title: str
+    popup_message: str
+
+
+class GuestAdSummaryOut(BaseModel):
+    total_guest_ads: int = 0
+    pending_approval: int = 0
+    approved_live: int = 0
+    rejected: int = 0
+    expired: int = 0
+    unpaid_drafts: int = 0
+    total_revenue: float = 0.0
 

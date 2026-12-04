@@ -10,6 +10,7 @@ from app.core.constants import LEGACY_ROLE_ALIASES, RoleName
 from app.core.permissions import ROLE_PERMISSIONS, Permission
 from app.core.security import hash_password
 from app.models.geo import GeoState
+from app.models.guest_advertisement_plan import GuestAdvertisementPlan
 from app.models.user import Permission as PermissionModel
 from app.models.user import Role, RolePermission, User
 from app.services.geo_service import import_geo_data
@@ -141,6 +142,67 @@ async def _create_default_super_admin(
     )
 
 
+async def _seed_guest_ad_plans(session: AsyncSession) -> None:
+    """Seed starter guest advertisement plans once if the table exists and is empty."""
+    from sqlalchemy import text
+
+    exists = (
+        await session.execute(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_name = 'guest_advertisement_plans')"
+            )
+        )
+    ).scalar()
+    if not exists:
+        return
+
+    count = await session.execute(select(GuestAdvertisementPlan.id).limit(1))
+    if count.first() is not None:
+        return
+
+    session.add_all(
+        [
+            GuestAdvertisementPlan(
+                label="1 Month",
+                description="1 Month guest advertisement plan",
+                duration_type="MONTHS",
+                duration_value=1,
+                months=1,
+                price=1000.00,
+                currency="INR",
+                sort_order=1,
+                is_active=True,
+                is_default=True,
+            ),
+            GuestAdvertisementPlan(
+                label="2 Months",
+                description="2 Months guest advertisement plan",
+                duration_type="MONTHS",
+                duration_value=2,
+                months=2,
+                price=1800.00,
+                currency="INR",
+                sort_order=2,
+                is_active=True,
+                is_default=False,
+            ),
+            GuestAdvertisementPlan(
+                label="3 Months",
+                description="3 Months guest advertisement plan",
+                duration_type="MONTHS",
+                duration_value=3,
+                months=3,
+                price=2500.00,
+                currency="INR",
+                sort_order=3,
+                is_active=True,
+                is_default=False,
+            ),
+        ]
+    )
+
+
 async def _seed_geo_data(session: AsyncSession) -> None:
     """Load the LGD geo master data once, when the tables are still empty.
 
@@ -184,6 +246,7 @@ async def bootstrap_app(session_factory: async_sessionmaker[AsyncSession]) -> No
             permission_models = await _seed_permissions(session)
             role_models = await _seed_roles(session, permission_models)
             await _create_default_super_admin(session, role_models)
+            await _seed_guest_ad_plans(session)
             await session.commit()
             logger.info(
                 "Bootstrap complete: roles, permissions and default admin seeded."

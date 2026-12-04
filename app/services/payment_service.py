@@ -864,6 +864,15 @@ class PaymentService:
                     )
             except Exception as exc:
                 logger.warning("Failed to complete contribution in webhook: %s", exc)
+        elif payment.workflow == PaymentWorkflow.GUEST_ADVERTISEMENT.value or notes.get("workflow") == PaymentWorkflow.GUEST_ADVERTISEMENT.value:
+            await self._complete_guest_ad_from_webhook(
+                payment,
+                razorpay_order_id=razorpay_order_id or payment.order_id,
+                razorpay_payment_id=razorpay_payment_id,
+                payment_method=payment_method,
+                gateway_response=rz_payment,
+                notes=notes,
+            )
         else:
             try:
                 await self.receipt_service.get_or_create_receipt(payment)
@@ -965,6 +974,57 @@ class PaymentService:
 
         return payment_link_id
 
+    async def _complete_guest_ad_from_webhook(
+        self,
+        payment: Payment,
+        *,
+        razorpay_order_id: str | None,
+        razorpay_payment_id: str | None,
+        payment_method: str | None = None,
+        gateway_response: dict | None = None,
+        notes: dict | None = None,
+    ) -> None:
+        """Finalize Guest Advertisement payment from a Razorpay webhook safely."""
+        try:
+            from app.models.advertisement import Advertisement
+            from app.services.advertisement_service import AdvertisementService
+
+            ad_id_str = (notes or {}).get("advertisement_id")
+            if not ad_id_str and payment.provider_metadata:
+                try:
+                    meta = (
+                        json.loads(payment.provider_metadata)
+                        if isinstance(payment.provider_metadata, str)
+                        else dict(payment.provider_metadata or {})
+                    )
+                    ad_id_str = meta.get("advertisement_id")
+                except Exception:
+                    ad_id_str = None
+
+            ad: Advertisement | None = None
+            if ad_id_str:
+                try:
+                    ad = await self.session.get(Advertisement, uuid.UUID(str(ad_id_str)))
+                except Exception:
+                    ad = None
+            if ad is None:
+                res = await self.session.execute(
+                    select(Advertisement).where(Advertisement.payment_id == payment.id)
+                )
+                ad = res.scalar_one_or_none()
+
+            if ad is not None:
+                await AdvertisementService(self.session).complete_guest_ad_payment(
+                    ad=ad,
+                    payment=payment,
+                    razorpay_order_id=razorpay_order_id or payment.order_id,
+                    razorpay_payment_id=razorpay_payment_id or payment.provider_reference or payment.order_id,
+                    payment_method=payment_method,
+                    gateway_response=gateway_response,
+                )
+        except Exception as exc:
+            logger.warning("Failed to complete guest ad in webhook: %s", exc)
+
     async def _handle_order_paid(self, payload: dict) -> str | None:
         """Handle ``order.paid`` backup event."""
         order_entity = payload.get("payload", {}).get("order", {}).get("entity", {})
@@ -980,6 +1040,13 @@ class PaymentService:
                 obligation = await self.obligations.get_by_id_for_update(payment.obligation_id)
                 if obligation:
                     await self._recalculate_obligation_ledger(obligation)
+            if payment.workflow == PaymentWorkflow.GUEST_ADVERTISEMENT.value:
+                await self._complete_guest_ad_from_webhook(
+                    payment,
+                    razorpay_order_id=razorpay_order_id,
+                    razorpay_payment_id=payment.provider_reference,
+                    notes=order_entity.get("notes") or {},
+                )
             await self.session.flush()
 
         return razorpay_order_id
@@ -1007,6 +1074,15 @@ class PaymentService:
                     amount=payment.amount,
                     raw_response=json.dumps(payload),
                 )
+                if payment.workflow == PaymentWorkflow.GUEST_ADVERTISEMENT.value:
+                    from app.models.advertisement import Advertisement
+
+                    res = await self.session.execute(
+                        select(Advertisement).where(Advertisement.payment_id == payment.id)
+                    )
+                    ad = res.scalar_one_or_none()
+                    if ad is not None and (ad.payment_status or "").upper() != "PAID":
+                        ad.payment_status = PaymentStatus.FAILED.value
                 await self.session.flush()
 
         return razorpay_payment_id, razorpay_order_id

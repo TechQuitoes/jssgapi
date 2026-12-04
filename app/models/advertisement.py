@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -16,6 +16,7 @@ from app.models.base import Base, SoftDeleteMixin, TimestampMixin, UUIDPrimaryKe
 if TYPE_CHECKING:
     from app.models.advertisement_subscription_plan import AdvertisementSubscriptionPlan
     from app.models.group import SocialGroup
+    from app.models.guest_advertisement_plan import GuestAdvertisementPlan
     from app.models.payment import Payment
     from app.models.user import User
 
@@ -103,12 +104,34 @@ class Advertisement(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
         DateTime(timezone=True), nullable=True
     )
     rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    advertiser_type: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="GROUP",
+        server_default=text("'GROUP'"),
+        index=True,
+    )
+    guest_plan_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey(
+            "guest_advertisement_plans.id",
+            name="fk_advertisements_guest_plan_id",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    )
+    guest_plan_label: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    admin_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     advertiser: Mapped[User | None] = relationship()
     group: Mapped[SocialGroup | None] = relationship(lazy="selectin")
     subscription_plan: Mapped[AdvertisementSubscriptionPlan | None] = relationship(
         lazy="selectin"
     )
+    guest_plan: Mapped[GuestAdvertisementPlan | None] = relationship(lazy="selectin")
     payment: Mapped[Payment | None] = relationship(lazy="selectin")
 
     @property
@@ -120,6 +143,18 @@ class Advertisement(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
         if self.payment:
             return self.payment.provider_reference or self.payment.order_id
         return None
+
+    @property
+    def razorpay_order_id(self) -> str | None:
+        return self.payment.order_id if self.payment else None
+
+    @property
+    def razorpay_payment_id(self) -> str | None:
+        return self.payment.provider_reference if self.payment else None
+
+    @property
+    def paid_at(self) -> datetime | None:
+        return self.payment.paid_at if self.payment else None
 
     @property
     def payment_method(self) -> str | None:

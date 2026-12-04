@@ -144,6 +144,13 @@ class PDFReceiptGenerator:
             badge_bg = HexColor("#F59E0B")
             title_text = "VOLUNTARY CONTRIBUTION / SAHAYOG RECEIPT"
             sub_title = "Charitable & Community Service Donation"
+        elif receipt_type.upper() == "ADVERTISEMENT":
+            primary = HexColor("#0F766E")       # Deep Teal
+            primary_dark = HexColor("#134E4A")
+            accent_bg = HexColor("#F0FDFA")      # Soft Teal Tint
+            badge_bg = HexColor("#0D9488")
+            title_text = "ADVERTISEMENT SUBSCRIPTION RECEIPT"
+            sub_title = "Guest & Promotional Campaign Subscription"
         else:
             primary = HexColor("#1E3A8A")       # Deep Royal Navy
             primary_dark = HexColor("#172554")
