@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from datetime import UTC, date, datetime
 from hashlib import sha256
 from typing import Any
@@ -90,9 +91,47 @@ def financial_year_for(date_value: datetime | None = None) -> str:
     return f"{dt.year - 1}-{dt.year}"
 
 
+_SAFE_SEARCH_PUNCTS = frozenset("@.+-_/")
+
+
 def sanitize_search_query(query: str) -> str:
-    cleaned = re.sub(r"[^\w\s@.+-]", "", query).strip()
+    """Clean a search string while keeping Unicode letters, combining marks (e.g. Hindi matras), digits, and safe symbols."""
+    kept: list[str] = []
+    for ch in query:
+        cat = unicodedata.category(ch)
+        if cat and cat[0] in ("L", "N", "M"):
+            kept.append(ch)
+        elif ch.isspace():
+            kept.append(" ")
+        elif ch in _SAFE_SEARCH_PUNCTS:
+            kept.append(ch)
+    cleaned = " ".join("".join(kept).split())
     return cleaned[:200]
+
+
+def escape_like(value: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcards (\\, %, _) so literal characters match accurately."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def phone_digit_needles(query: str) -> list[str]:
+    """Return normalized digit-only substrings when query looks like a phone fragment."""
+    stripped = query.strip()
+    if not stripped:
+        return []
+    digits = re.sub(r"\D", "", stripped)
+    if not digits:
+        return []
+    # Only treat as phone search if the query is phone-like or has >= 3 digits
+    is_phone_chars = bool(re.fullmatch(r"[+\d\s().-]+", stripped))
+    if not is_phone_chars and len(digits) < 3:
+        return []
+    needles = [digits]
+    if digits.startswith("91") and len(digits) > 10:
+        needles.append(digits[2:])
+    elif digits.startswith("0") and len(digits) > 10:
+        needles.append(digits[1:])
+    return list(dict.fromkeys(n for n in needles if n))
 
 
 def mask_email(email: str) -> str:

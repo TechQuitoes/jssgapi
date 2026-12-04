@@ -152,16 +152,24 @@ async def list_advertisements(
     status: str | None = Query(default=None),
     placement: str | None = Query(default=None),
     active_only: bool = Query(default=False),
+    search: str | None = Query(default=None, max_length=200),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ):
-    """List advertisements with optional filtering by group, placement, and status.
+    """List advertisements with optional filtering by group, placement, status, and search.
 
     Advertisements are home screen promotional banners visible to Super Admin,
     Group Admin, and Member alike. When group_id is not specified, all
     advertisements are returned regardless of the user's role or group.
     """
     stmt = select(Advertisement).where(Advertisement.is_deleted.is_(False))
+    rank_expr = None
+    if search and search.strip():
+        where_cond, rank_expr = AdvertisementRepository.build_search_expressions(
+            search.strip()
+        )
+        if where_cond is not None:
+            stmt = stmt.where(where_cond)
 
     if group_id is not None:
         stmt = stmt.where(
@@ -184,8 +192,13 @@ async def list_advertisements(
         await db.execute(select(func.count()).select_from(stmt.subquery()))
     ).scalar_one()
 
+    order_clauses = (
+        [rank_expr.asc(), Advertisement.created_at.desc()]
+        if rank_expr is not None
+        else [Advertisement.created_at.desc()]
+    )
     result = await db.execute(
-        stmt.order_by(Advertisement.created_at.desc())
+        stmt.order_by(*order_clauses)
         .limit(page_size)
         .offset((page - 1) * page_size)
     )

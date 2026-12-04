@@ -4,8 +4,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
+from app.schemas.advertisement import AdvertisementOut
+from app.schemas.event import EventOut
 from app.schemas.group import GroupAdminOut, SocialGroupOut
+from app.schemas.group_payment import GroupObligationOut
+from app.schemas.jain_tirth import JainTirthOut
 from app.schemas.member import MemberListItemOut
+from app.schemas.payment import ContributionHistoryItem
 
 
 class SearchPagination(BaseModel):
@@ -42,9 +47,39 @@ class GroupSearchSection(BaseModel):
     pagination: SearchPagination
 
 
+class JainTirthSearchSection(BaseModel):
+    items: list[JainTirthOut]
+    pagination: SearchPagination
+
+
+class EventSearchSection(BaseModel):
+    items: list[EventOut]
+    pagination: SearchPagination
+
+
+class AdvertisementSearchSection(BaseModel):
+    items: list[AdvertisementOut]
+    pagination: SearchPagination
+
+
+class ContributionSearchSection(BaseModel):
+    items: list[ContributionHistoryItem]
+    pagination: SearchPagination
+
+
+class FeePaymentSearchSection(BaseModel):
+    items: list[GroupObligationOut]
+    pagination: SearchPagination
+
+
 class SearchData(BaseModel):
     members: MemberSearchSection | None = None
     groups: GroupSearchSection | None = None
+    jain_tirths: JainTirthSearchSection | None = None
+    events: EventSearchSection | None = None
+    advertisements: AdvertisementSearchSection | None = None
+    contributions: ContributionSearchSection | None = None
+    fee_payments: FeePaymentSearchSection | None = None
 
 
 class SearchQuery(BaseModel):
@@ -54,3 +89,4 @@ class SearchQuery(BaseModel):
     group_name: str | None = None
     location: str | None = None
     status: str | None = None
+    billing_period: str | None = None

@@ -393,14 +393,16 @@ async def list_contributions(
     current_user: CurrentUser,
     db: DBSession,
     group_id: UUID | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=200),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ):
-    """List successful voluntary contributions."""
+    """List successful voluntary contributions with optional keyword search."""
     service = PaymentService(db)
     items, pagination = await service.list_contributions(
         user=current_user,
         group_id=group_id,
+        search=search,
         page=page,
         page_size=page_size,
     )

@@ -2290,26 +2290,38 @@ class PaymentService:
         *,
         user: Any,
         group_id: uuid.UUID | None = None,
+        search: str | None = None,
+        location: str | None = None,
+        status: str | None = None,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """List past successful voluntary contributions."""
+        """List past voluntary contributions (with optional search and filters)."""
         from app.core.constants import RoleName, resolve_role_name
+        from app.models.group import SocialGroup
+        from app.repositories.payment_repository import PaymentRepository
+        from app.repositories.search_utils import ilike_contains, like_patterns
         from app.schemas.payment import ContributionHistoryItem
 
         role = resolve_role_name(user.role.name) if user and user.role else RoleName.MEMBER
+        target_status = status or PaymentStatus.SUCCESS.value
 
         stmt = select(Payment).where(
             Payment.workflow == PaymentWorkflow.MEMBER_CONTRIBUTION.value,
-            Payment.status == PaymentStatus.SUCCESS.value,
+            Payment.status == target_status,
         )
 
         if role == RoleName.SUPER_ADMIN:
             if group_id:
                 stmt = stmt.where(Payment.group_id == group_id)
         elif role == RoleName.GROUP_ADMIN:
-            effective_group_id = group_id or user.group_id
-            stmt = stmt.where(Payment.group_id == effective_group_id)
+            effective_group_id = group_id or getattr(user, "group_id", None)
+            if effective_group_id is not None:
+                stmt = stmt.where(Payment.group_id == effective_group_id)
+            else:
+                stmt = stmt.where(Payment.id.is_(None))
+        elif role == RoleName.GUEST:
+            stmt = stmt.where(Payment.id.is_(None))
         else:
             # MEMBER: filter to payments linked to their member id, user id, or group
             member_id: uuid.UUID | None = None
@@ -2346,17 +2358,58 @@ class PaymentService:
                 stmt = stmt.where(Payment.provider_metadata.contains(f'"donor_user_id": "{user_id}"'))
             elif getattr(user, "group_id", None):
                 stmt = stmt.where(Payment.group_id == user.group_id)
+            else:
+                stmt = stmt.where(Payment.id.is_(None))
+
+        rank_expr = None
+        if search and search.strip():
+            where_cond, rank_expr = PaymentRepository.build_contribution_search_expressions(
+                search.strip()
+            )
+            if where_cond is not None:
+                stmt = stmt.where(where_cond)
+
+        if location:
+            _, _, loc_needle, _ = like_patterns(location)
+            stmt = stmt.where(
+                or_(
+                    Payment.group_id.in_(
+                        select(SocialGroup.id).where(
+                            SocialGroup.is_deleted.is_(False),
+                            or_(
+                                ilike_contains(SocialGroup.city, loc_needle),
+                                ilike_contains(SocialGroup.state, loc_needle),
+                                ilike_contains(SocialGroup.name, loc_needle),
+                            ),
+                        )
+                    ),
+                    Payment.member_id.in_(
+                        select(Member.id).where(
+                            Member.is_deleted.is_(False),
+                            or_(
+                                ilike_contains(Member.profile_data["city"].astext, loc_needle),
+                                ilike_contains(Member.profile_data["state"].astext, loc_needle),
+                            ),
+                        )
+                    ),
+                )
+            )
 
         count_stmt = select(func.count()).select_from(stmt.subquery())
         total = (await self.session.execute(count_stmt)).scalar_one()
 
         offset = (page - 1) * page_size
+        order_clauses = (
+            [rank_expr.asc(), Payment.paid_at.desc().nullslast(), Payment.created_at.desc()]
+            if rank_expr is not None
+            else [Payment.paid_at.desc().nullslast(), Payment.created_at.desc()]
+        )
         stmt = (
             stmt.options(
                 selectinload(Payment.group),
                 selectinload(Payment.member).selectinload(Member.group),
             )
-            .order_by(Payment.paid_at.desc().nullslast(), Payment.created_at.desc())
+            .order_by(*order_clauses)
             .limit(page_size)
             .offset(offset)
         )

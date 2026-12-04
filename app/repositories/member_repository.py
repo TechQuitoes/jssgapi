@@ -14,6 +14,16 @@ from app.models.member_group import MemberGroupMembership
 from app.models.professional import ProfessionalInformation
 from app.models.user import Role, User
 from app.repositories.base_repository import BaseRepository
+from app.repositories.search_utils import (
+    combine_token_search,
+    ilike_contains,
+    ilike_exact,
+    ilike_prefix,
+    ilike_word_prefix,
+    like_patterns,
+    phone_match_conditions,
+    phone_prefix_conditions,
+)
 from app.utils.helpers import is_valid_uuid
 
 # ``Member.group`` and ``Member.location`` use the default lazy strategy, which
@@ -291,14 +301,9 @@ def designation_filter(designation: str | None = None):
     )
 
 
-def _build_member_search_expressions(query: str):
-    clean_q = query.strip()
-    if not clean_q:
-        return None, None
-
-    prefix = f"{clean_q}%"
-    contains = f"%{clean_q}%"
-    tokens = [t for t in clean_q.split() if t]
+def _member_term_conditions(term: str):
+    """Build all field-matching SQL conditions for a single search term on Member."""
+    escaped, prefix, contains, word_prefix = like_patterns(term)
 
     full_name_first_last = func.concat(
         Member.first_name, " ", func.coalesce(Member.last_name, "")
@@ -320,16 +325,10 @@ def _build_member_search_expressions(query: str):
         .where(
             FamilyMember.member_id == Member.id,
             func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-            FamilyMember.name.ilike(contains),
-        )
-        .exists()
-    )
-    spouse_name_prefix_exists = (
-        select(FamilyMember.id)
-        .where(
-            FamilyMember.member_id == Member.id,
-            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-            FamilyMember.name.ilike(prefix),
+            or_(
+                ilike_contains(FamilyMember.name, contains),
+                ilike_contains(FamilyMember.name_hi, contains),
+            ),
         )
         .exists()
     )
@@ -338,121 +337,200 @@ def _build_member_search_expressions(query: str):
         .where(
             FamilyMember.member_id == Member.id,
             func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-            FamilyMember.contact_phone.ilike(contains),
+            or_(*phone_match_conditions(FamilyMember.contact_phone, term)),
+        )
+        .exists()
+    )
+    secondary_group_exists = (
+        select(MemberGroupMembership.id)
+        .join(SocialGroup, SocialGroup.id == MemberGroupMembership.group_id)
+        .where(
+            MemberGroupMembership.member_id == Member.id,
+            SocialGroup.is_deleted.is_(False),
+            or_(
+                ilike_contains(SocialGroup.name, contains),
+                ilike_contains(SocialGroup.name_hi, contains),
+                ilike_contains(SocialGroup.group_id, contains),
+                ilike_contains(SocialGroup.city, contains),
+                ilike_contains(SocialGroup.state, contains),
+            ),
         )
         .exists()
     )
 
-    single_field_conditions = [
-        Member.first_name.ilike(contains),
-        Member.middle_name.ilike(contains),
-        Member.last_name.ilike(contains),
-        full_name_first_last.ilike(contains),
-        full_name_with_middle.ilike(contains),
-        full_name_last_first.ilike(contains),
-        Member.profile_data["full_name"].astext.ilike(contains),
-        Member.contact_email.ilike(contains),
-        Member.contact_phone.ilike(contains),
-        Member.membership_number.ilike(contains),
-        Member.address_line.ilike(contains),
-        Member.occupation_summary.ilike(contains),
-        # Spouse fields
-        Member.profile_data["spouse_name"].astext.ilike(contains),
-        Member.profile_data["spouse_mobile"].astext.ilike(contains),
+    conditions = [
+        # Names & Hindi names
+        ilike_contains(Member.first_name, contains),
+        ilike_contains(Member.middle_name, contains),
+        ilike_contains(Member.last_name, contains),
+        ilike_contains(Member.first_name_hi, contains),
+        ilike_contains(Member.middle_name_hi, contains),
+        ilike_contains(Member.last_name_hi, contains),
+        ilike_contains(full_name_first_last, contains),
+        ilike_contains(full_name_with_middle, contains),
+        ilike_contains(full_name_last_first, contains),
+        ilike_contains(Member.profile_data["full_name"].astext, contains),
+        # Contact & membership
+        ilike_contains(Member.contact_email, contains),
+        *phone_match_conditions(Member.contact_phone, term),
+        *phone_match_conditions(Member.profile_data["phone"].astext, term),
+        *phone_match_conditions(Member.profile_data["mobile_number"].astext, term),
+        ilike_contains(Member.membership_number, contains),
+        ilike_contains(Member.address_line, contains),
+        ilike_contains(Member.address_line_hi, contains),
+        ilike_contains(Member.occupation_summary, contains),
+        ilike_contains(Member.occupation_summary_hi, contains),
+        ilike_contains(Member.post_holder_title, contains),
+        # Spouse fields (profile_data + family_members)
+        ilike_contains(Member.profile_data["spouse_name"].astext, contains),
+        *phone_match_conditions(Member.profile_data["spouse_mobile"].astext, term),
         spouse_name_exists,
         spouse_phone_exists,
-        # Location fields (City, State, Area, Name)
-        Location.name.ilike(contains),
-        Location.city.ilike(contains),
-        Location.state.ilike(contains),
-        Location.area.ilike(contains),
-        Member.profile_data["city"].astext.ilike(contains),
-        Member.profile_data["state"].astext.ilike(contains),
-        Member.profile_data["area"].astext.ilike(contains),
-        Member.profile_data["address"].astext.ilike(contains),
-        # Social Group
-        SocialGroup.name.ilike(contains),
-        Member.profile_data["social_group_name"].astext.ilike(contains),
-        # Occupation / Education
-        Member.profile_data["member_occupation"].astext.ilike(contains),
-        Member.profile_data["member_education"].astext.ilike(contains),
-        Member.profile_data["company_name"].astext.ilike(contains),
-        # Member ID & Group ID prefix / contains
-        cast(Member.id, String).ilike(f"{clean_q}%"),
-        cast(Member.group_id, String).ilike(f"{clean_q}%"),
+        # Location fields (City, State, Area, Pincode, Address)
+        ilike_contains(Location.name, contains),
+        ilike_contains(Location.city, contains),
+        ilike_contains(Location.state, contains),
+        ilike_contains(Location.area, contains),
+        ilike_contains(Location.pincode, contains),
+        ilike_contains(Member.profile_data["city"].astext, contains),
+        ilike_contains(Member.profile_data["state"].astext, contains),
+        ilike_contains(Member.profile_data["area"].astext, contains),
+        ilike_contains(Member.profile_data["address"].astext, contains),
+        ilike_contains(Member.profile_data["pincode"].astext, contains),
+        # Social Group (primary, secondary memberships, and free-text sheet group)
+        ilike_contains(SocialGroup.name, contains),
+        ilike_contains(SocialGroup.name_hi, contains),
+        ilike_contains(SocialGroup.group_id, contains),
+        ilike_contains(SocialGroup.city, contains),
+        ilike_contains(SocialGroup.state, contains),
+        secondary_group_exists,
+        ilike_contains(Member.profile_data["social_group_name"].astext, contains),
+        ilike_contains(
+            Member.profile_data["social_group_association_name"].astext, contains
+        ),
+        # Occupation / Education / Designation
+        ilike_contains(Member.profile_data["member_occupation"].astext, contains),
+        ilike_contains(Member.profile_data["member_education"].astext, contains),
+        ilike_contains(Member.profile_data["company_name"].astext, contains),
+        ilike_contains(Member.profile_data["group_designation"].astext, contains),
+        # Member ID & Group ID prefix
+        ilike_prefix(cast(Member.id, String), prefix),
+        ilike_prefix(cast(Member.group_id, String), prefix),
     ]
 
-    if is_valid_uuid(clean_q):
-        parsed_uuid = UUID(clean_q)
-        single_field_conditions.extend([
-            Member.id == parsed_uuid,
-            Member.group_id == parsed_uuid,
-        ])
+    if is_valid_uuid(term):
+        parsed_uuid = UUID(term)
+        conditions.extend([Member.id == parsed_uuid, Member.group_id == parsed_uuid])
 
-    single_needle_match = or_(*single_field_conditions)
+    return or_(*conditions)
 
-    if len(tokens) > 1:
-        token_clauses = []
-        for t in tokens:
-            t_contains = f"%{t}%"
-            t_spouse_exists = (
-                select(FamilyMember.id)
-                .where(
-                    FamilyMember.member_id == Member.id,
-                    func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-                    FamilyMember.name.ilike(t_contains),
-                )
-                .exists()
-            )
-            t_cond = or_(
-                Member.first_name.ilike(t_contains),
-                Member.middle_name.ilike(t_contains),
-                Member.last_name.ilike(t_contains),
-                Member.profile_data["full_name"].astext.ilike(t_contains),
-                Member.profile_data["spouse_name"].astext.ilike(t_contains),
-                t_spouse_exists,
-                Location.city.ilike(t_contains),
-                Location.state.ilike(t_contains),
-                Location.name.ilike(t_contains),
-                Member.profile_data["city"].astext.ilike(t_contains),
-                Member.profile_data["state"].astext.ilike(t_contains),
-                SocialGroup.name.ilike(t_contains),
-                Member.profile_data["social_group_name"].astext.ilike(t_contains),
-                Member.contact_phone.ilike(t_contains),
-                Member.membership_number.ilike(t_contains),
-                Member.contact_email.ilike(t_contains),
-            )
-            token_clauses.append(t_cond)
-        where_condition = or_(single_needle_match, and_(*token_clauses))
-    else:
-        where_condition = single_needle_match
+
+def _build_member_search_expressions(query: str):
+    clean_q = query.strip()
+    if not clean_q:
+        return None, None
+
+    escaped, prefix, contains, word_prefix = like_patterns(clean_q)
+    tokens = [t for t in clean_q.split() if t]
+
+    full_name_first_last = func.concat(
+        Member.first_name, " ", func.coalesce(Member.last_name, "")
+    )
+    spouse_rel_types = ["spouse", "wife", "husband"]
+    spouse_name_prefix_exists = (
+        select(FamilyMember.id)
+        .where(
+            FamilyMember.member_id == Member.id,
+            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
+            ilike_prefix(FamilyMember.name, prefix),
+        )
+        .exists()
+    )
+    spouse_name_word_exists = (
+        select(FamilyMember.id)
+        .where(
+            FamilyMember.member_id == Member.id,
+            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
+            ilike_word_prefix(FamilyMember.name, word_prefix),
+        )
+        .exists()
+    )
+    spouse_name_exists = (
+        select(FamilyMember.id)
+        .where(
+            FamilyMember.member_id == Member.id,
+            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
+            ilike_contains(FamilyMember.name, contains),
+        )
+        .exists()
+    )
+    spouse_phone_exists = (
+        select(FamilyMember.id)
+        .where(
+            FamilyMember.member_id == Member.id,
+            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
+            or_(*phone_match_conditions(FamilyMember.contact_phone, clean_q)),
+        )
+        .exists()
+    )
+
+    single_needle_match = _member_term_conditions(clean_q)
+    where_condition = combine_token_search(
+        single_needle_match, tokens, _member_term_conditions
+    )
 
     rank_expr = case(
-        (Member.first_name.ilike(clean_q), 1),
-        (Member.first_name.ilike(prefix), 2),
-        (Member.last_name.ilike(prefix), 3),
-        (full_name_first_last.ilike(prefix), 4),
-        (Member.profile_data["spouse_name"].astext.ilike(prefix), 5),
-        (spouse_name_prefix_exists, 5),
-        (Location.city.ilike(prefix), 6),
-        (Member.profile_data["city"].astext.ilike(prefix), 6),
-        (Location.state.ilike(prefix), 7),
-        (Member.profile_data["state"].astext.ilike(prefix), 7),
-        (SocialGroup.name.ilike(prefix), 8),
-        (Member.profile_data["social_group_name"].astext.ilike(prefix), 8),
-        (Member.first_name.ilike(contains), 9),
-        (Member.last_name.ilike(contains), 10),
-        (full_name_first_last.ilike(contains), 11),
-        (Member.profile_data["spouse_name"].astext.ilike(contains), 12),
-        (spouse_name_exists, 12),
-        (Location.city.ilike(contains), 13),
-        (Member.profile_data["city"].astext.ilike(contains), 13),
-        (Location.state.ilike(contains), 14),
-        (SocialGroup.name.ilike(contains), 15),
-        (Member.membership_number.ilike(prefix), 16),
-        (Member.contact_phone.ilike(prefix), 17),
-        (Member.membership_number.ilike(contains), 18),
-        (Member.contact_phone.ilike(contains), 19),
+        # 1. Exact matches on primary identity fields
+        (ilike_exact(Member.first_name, escaped), 1),
+        (ilike_exact(Member.last_name, escaped), 1),
+        (ilike_exact(full_name_first_last, escaped), 1),
+        (ilike_exact(Member.profile_data["full_name"].astext, escaped), 1),
+        (ilike_exact(Member.membership_number, escaped), 1),
+        # 2. Prefix matches on person name & surname
+        (ilike_prefix(Member.first_name, prefix), 2),
+        (ilike_prefix(Member.last_name, prefix), 3),
+        (ilike_prefix(full_name_first_last, prefix), 4),
+        (ilike_prefix(Member.profile_data["full_name"].astext, prefix), 4),
+        # 3. Word-start matches on full name / surname
+        (ilike_word_prefix(Member.first_name, word_prefix), 5),
+        (ilike_word_prefix(Member.last_name, word_prefix), 5),
+        (ilike_word_prefix(full_name_first_last, word_prefix), 5),
+        (ilike_word_prefix(Member.profile_data["full_name"].astext, word_prefix), 5),
+        # 4. Spouse name prefix / word-start
+        (ilike_prefix(Member.profile_data["spouse_name"].astext, prefix), 6),
+        (spouse_name_prefix_exists, 6),
+        (ilike_word_prefix(Member.profile_data["spouse_name"].astext, word_prefix), 7),
+        (spouse_name_word_exists, 7),
+        # 5. City / state / area prefix
+        (ilike_prefix(Location.city, prefix), 8),
+        (ilike_prefix(Member.profile_data["city"].astext, prefix), 8),
+        (ilike_prefix(Location.name, prefix), 8),
+        (ilike_prefix(Location.area, prefix), 9),
+        (ilike_prefix(Member.profile_data["area"].astext, prefix), 9),
+        (ilike_prefix(Location.state, prefix), 10),
+        (ilike_prefix(Member.profile_data["state"].astext, prefix), 10),
+        # 6. Group / membership / phone prefix
+        (ilike_prefix(SocialGroup.name, prefix), 11),
+        (ilike_prefix(SocialGroup.group_id, prefix), 11),
+        (ilike_prefix(Member.profile_data["social_group_name"].astext, prefix), 11),
+        (ilike_prefix(Member.membership_number, prefix), 12),
+        (or_(*phone_prefix_conditions(Member.contact_phone, clean_q)), 12),
+        (or_(*phone_prefix_conditions(Member.profile_data["spouse_mobile"].astext, clean_q)), 13),
+        # 7. Substring matches on person, spouse, city, phone, group
+        (ilike_contains(Member.first_name, contains), 14),
+        (ilike_contains(Member.last_name, contains), 15),
+        (ilike_contains(full_name_first_last, contains), 16),
+        (ilike_contains(Member.profile_data["full_name"].astext, contains), 16),
+        (ilike_contains(Member.profile_data["spouse_name"].astext, contains), 17),
+        (spouse_name_exists, 17),
+        (ilike_contains(Location.city, contains), 18),
+        (ilike_contains(Member.profile_data["city"].astext, contains), 18),
+        (ilike_contains(Location.state, contains), 19),
+        (or_(*phone_match_conditions(Member.contact_phone, clean_q)), 20),
+        (or_(*phone_match_conditions(Member.profile_data["spouse_mobile"].astext, clean_q)), 21),
+        (spouse_phone_exists, 21),
+        (ilike_contains(Member.membership_number, contains), 22),
+        (ilike_contains(SocialGroup.name, contains), 23),
         else_=30,
     )
 
@@ -694,7 +772,6 @@ class MemberRepository(BaseRepository[Member]):
         and profile fields. Natural ranking prioritizes exact/prefix name matches.
         """
         where_cond, rank_expr = _build_member_search_expressions(query)
-        location_needle = f"%{location}%" if location else None
 
         stmt = (
             select(Member)
@@ -713,16 +790,19 @@ class MemberRepository(BaseRepository[Member]):
             stmt = stmt.where(Member.membership_status == membership_status)
         if group_name:
             stmt = stmt.where(group_name_filter(group_name))
-        if location_needle is not None:
+        if location:
+            _, _, location_needle, _ = like_patterns(location)
             stmt = stmt.where(
                 or_(
-                    Location.name.ilike(location_needle),
-                    Location.city.ilike(location_needle),
-                    Location.area.ilike(location_needle),
-                    Location.state.ilike(location_needle),
-                    Member.profile_data["city"].astext.ilike(location_needle),
-                    Member.profile_data["state"].astext.ilike(location_needle),
-                    Member.profile_data["area"].astext.ilike(location_needle),
+                    ilike_contains(Location.name, location_needle),
+                    ilike_contains(Location.city, location_needle),
+                    ilike_contains(Location.area, location_needle),
+                    ilike_contains(Location.state, location_needle),
+                    ilike_contains(SocialGroup.city, location_needle),
+                    ilike_contains(SocialGroup.state, location_needle),
+                    ilike_contains(Member.profile_data["city"].astext, location_needle),
+                    ilike_contains(Member.profile_data["state"].astext, location_needle),
+                    ilike_contains(Member.profile_data["area"].astext, location_needle),
                 )
             )
 
