@@ -864,7 +864,13 @@ class PaymentService:
                     )
             except Exception as exc:
                 logger.warning("Failed to complete contribution in webhook: %s", exc)
-        elif payment.workflow == PaymentWorkflow.GUEST_ADVERTISEMENT.value or notes.get("workflow") == PaymentWorkflow.GUEST_ADVERTISEMENT.value:
+        elif payment.workflow in (
+            PaymentWorkflow.GUEST_ADVERTISEMENT.value,
+            PaymentWorkflow.ADVERTISEMENT_SUBSCRIPTION.value,
+        ) or notes.get("workflow") in (
+            PaymentWorkflow.GUEST_ADVERTISEMENT.value,
+            PaymentWorkflow.ADVERTISEMENT_SUBSCRIPTION.value,
+        ):
             await self._complete_guest_ad_from_webhook(
                 payment,
                 razorpay_order_id=razorpay_order_id or payment.order_id,
@@ -1040,7 +1046,10 @@ class PaymentService:
                 obligation = await self.obligations.get_by_id_for_update(payment.obligation_id)
                 if obligation:
                     await self._recalculate_obligation_ledger(obligation)
-            if payment.workflow == PaymentWorkflow.GUEST_ADVERTISEMENT.value:
+            if payment.workflow in (
+                PaymentWorkflow.GUEST_ADVERTISEMENT.value,
+                PaymentWorkflow.ADVERTISEMENT_SUBSCRIPTION.value,
+            ):
                 await self._complete_guest_ad_from_webhook(
                     payment,
                     razorpay_order_id=razorpay_order_id,
@@ -1074,7 +1083,10 @@ class PaymentService:
                     amount=payment.amount,
                     raw_response=json.dumps(payload),
                 )
-                if payment.workflow == PaymentWorkflow.GUEST_ADVERTISEMENT.value:
+                if payment.workflow in (
+                    PaymentWorkflow.GUEST_ADVERTISEMENT.value,
+                    PaymentWorkflow.ADVERTISEMENT_SUBSCRIPTION.value,
+                ):
                     from app.models.advertisement import Advertisement
 
                     res = await self.session.execute(

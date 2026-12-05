@@ -15,7 +15,7 @@ from app.config import get_settings
 from app.core.exceptions import AppException
 from app.core.redis import redis_client
 from app.core.responses import error_response
-from app.database import async_session_factory
+from app.database import async_session_factory, engine
 from app.services.bootstrap_service import bootstrap_app
 from app.services.media_storage import validate_storage_configuration
 
@@ -43,6 +43,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         await redis_client.close()
+        await engine.dispose()
 
 
 app = FastAPI(

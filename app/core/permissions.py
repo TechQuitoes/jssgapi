@@ -94,6 +94,7 @@ class Permission:
 
     ADVERTISEMENT_READ = "advertisement.read"
     ADVERTISEMENT_CREATE = "advertisement.create"
+    ADVERTISEMENT_SUBMIT = "advertisement.submit"
     ADVERTISEMENT_APPROVE = "advertisement.approve"
     ADVERTISEMENT_PRICING_MANAGE = "advertisement.pricing_manage"
     GUEST_ADVERTISEMENT_SUBMIT = "advertisement.guest_submit"
@@ -160,6 +161,7 @@ ROLE_PERMISSIONS: dict[RoleName, set[str]] = {
         Permission.NOTIFICATION_SEND,
         Permission.ADVERTISEMENT_READ,
         Permission.ADVERTISEMENT_CREATE,
+        Permission.ADVERTISEMENT_SUBMIT,
         Permission.ADVERTISEMENT_APPROVE,
         Permission.ADVERTISEMENT_PRICING_MANAGE,
         Permission.GUEST_ADVERTISEMENT_SUBMIT,
@@ -205,6 +207,7 @@ ROLE_PERMISSIONS: dict[RoleName, set[str]] = {
         Permission.NOTIFICATION_READ,
         Permission.ADVERTISEMENT_READ,
         Permission.ADVERTISEMENT_CREATE,
+        Permission.ADVERTISEMENT_SUBMIT,
         Permission.MEDIA_READ,
         Permission.MEDIA_UPLOAD,
         Permission.PAYMENT_READ,
@@ -223,10 +226,12 @@ ROLE_PERMISSIONS: dict[RoleName, set[str]] = {
         Permission.NEWS_READ,
         Permission.NOTIFICATION_READ,
         Permission.ADVERTISEMENT_READ,
+        Permission.ADVERTISEMENT_SUBMIT,
         Permission.MEDIA_READ,
     },
     RoleName.GUEST: {
         Permission.ADVERTISEMENT_READ,
+        Permission.ADVERTISEMENT_SUBMIT,
         Permission.GUEST_ADVERTISEMENT_SUBMIT,
     },
 }

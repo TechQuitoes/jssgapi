@@ -7,23 +7,92 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+PlanTargetRole = Literal["ALL", "GUEST", "MEMBER", "GROUP_ADMIN", "SUPER_ADMIN"]
+AdPaymentMode = Literal["TEST_BYPASS", "RAZORPAY"]
+
 
 class SubscriptionDurationOption(BaseModel):
+    id: UUID | None = None
+    target_role: str = "ALL"
+    duration_type: str = "MONTHS"
+    duration_value: int = 1
     months: int
     label: str
     description: str
     price: Decimal
     currency: str = "INR"
+    sort_order: int = 0
+    is_active: bool = True
     is_default: bool = False
 
 
 class SubscriptionPriceUpdate(BaseModel):
     months: int = Field(ge=1)
     price: Decimal = Field(gt=0)
+    target_role: PlanTargetRole | None = None
+    id: UUID | None = None
 
 
 class SubscriptionPricingUpdate(BaseModel):
     plans: list[SubscriptionPriceUpdate] = Field(min_length=1)
+    target_role: PlanTargetRole = "ALL"
+
+
+class AdPlanOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    target_role: str = "ALL"
+    label: str
+    description: str | None = None
+    duration_type: str = "MONTHS"
+    duration_value: int
+    months: int
+    price: Decimal
+    currency: str = "INR"
+    sort_order: int = 0
+    is_active: bool = True
+    is_default: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdPlanCreate(BaseModel):
+    target_role: PlanTargetRole = "ALL"
+    label: str = Field(min_length=1, max_length=80)
+    description: str | None = None
+    duration_type: Literal["DAYS", "MONTHS"] = "MONTHS"
+    duration_value: int = Field(ge=1, le=3650)
+    price: Decimal = Field(gt=0)
+    currency: str = "INR"
+    sort_order: int = 0
+    is_active: bool = True
+    is_default: bool = False
+
+
+class AdPlanUpdate(BaseModel):
+    target_role: PlanTargetRole | None = None
+    label: str | None = Field(default=None, min_length=1, max_length=80)
+    description: str | None = None
+    duration_type: Literal["DAYS", "MONTHS"] | None = None
+    duration_value: int | None = Field(default=None, ge=1, le=3650)
+    price: Decimal | None = Field(default=None, gt=0)
+    sort_order: int | None = None
+    is_active: bool | None = None
+    is_default: bool | None = None
+
+
+class AdvertisementConfigOut(BaseModel):
+    payment_mode: AdPaymentMode = "TEST_BYPASS"
+    razorpay_enabled: bool = False
+    require_approval: bool = True
+    razorpay_key_id: str | None = None
+
+
+class AdvertisementConfigUpdate(BaseModel):
+    payment_mode: AdPaymentMode | None = None
+    razorpay_enabled: bool | None = None
+    require_approval: bool | None = None
 
 
 class AdvertisementCreate(BaseModel):
@@ -31,8 +100,11 @@ class AdvertisementCreate(BaseModel):
     person_name: str | None = None
     mobile_number: str | None = None
     group_id: UUID | None = None
-    start_date: datetime | date | None = None
-    end_date: datetime | date | None = None
+    start_date: datetime | date | str | None = None
+    end_date: datetime | date | str | None = None
+    plan_id: UUID | None = None
+    subscription_plan_id: UUID | None = None
+    guest_plan_id: UUID | None = None
     subscription_months: int = 1
     cover_image_url: str | None = None
     cover_image_thumb_url: str | None = None
@@ -47,6 +119,29 @@ class AdvertisementCreate(BaseModel):
     target_url: str | None = None
     status: str | None = None
     is_active: bool = True
+    submit_for_approval: bool | None = None
+    test_submit: bool | None = None
+
+
+class AdvertisementBookRequest(BaseModel):
+    title: str
+    person_name: str | None = None
+    mobile_number: str | None = None
+    group_id: UUID | None = None
+    start_date: datetime | date | str | None = None
+    end_date: datetime | date | str | None = None
+    plan_id: UUID | None = None
+    subscription_plan_id: UUID | None = None
+    guest_plan_id: UUID | None = None
+    subscription_months: int | None = None
+    amount: Decimal | float | None = None
+    cover_image_url: str | None = None
+    cover_image_thumb_url: str | None = None
+    large_image_url: str | None = None
+    description: str | None = None
+    placement: str = "HOME_BANNER"
+    target_url: str | None = None
+    test_submit: bool | None = None
 
 
 class AdvertisementUpdate(BaseModel):
@@ -95,6 +190,9 @@ class AdvertisementOut(BaseModel):
     amount: Decimal | float | None = None
     subscription_months: int | None = 1
     subscription_plan_id: UUID | None = None
+    plan_label: str | None = None
+    duration_type: str | None = None
+    duration_value: int | None = None
     currency: str | None = None
     purchased_at: datetime | None = None
     subscription_start_date: datetime | None = None
@@ -106,6 +204,7 @@ class AdvertisementOut(BaseModel):
     status: str
     is_active: bool
     payment_status: str | None = None
+    payment_mode: str | None = None
     payment_id: UUID | None = None
     transaction_id: str | None = None
     payment_method: str | None = None
@@ -129,14 +228,27 @@ class AdvertisementOut(BaseModel):
     @model_validator(mode="after")
     def _fill_thumb_url(self) -> AdvertisementOut:
         if not self.thumb_url:
-            self.thumb_url = self.cover_image_thumb_url or self.cover_image_url or self.media_url
+            self.thumb_url = (
+                self.cover_image_thumb_url or self.cover_image_url or self.media_url
+            )
         return self
+
+
+class AdvertisementImageUploadOut(BaseModel):
+    url: str
+    thumb_url: str | None = None
+    cover_image_url: str | None = None
+    large_image_url: str | None = None
+    image_type: str
+    media_id: UUID
 
 
 class AdvertisementRenewRequest(BaseModel):
     """Payload to renew an advertisement for a new subscription period."""
 
-    subscription_months: int = Field(ge=1, description="Number of months for renewed subscription")
+    subscription_months: int = Field(
+        ge=1, description="Number of months for renewed subscription"
+    )
     start_date: datetime | date | None = None
     end_date: datetime | date | None = None
     payment_method: str = "ONLINE"
@@ -147,10 +259,12 @@ class AdvertisementRenewRequest(BaseModel):
 class AdvertisementPaymentOrderResponse(BaseModel):
     """Response returned when a Razorpay checkout order is initiated for an ad."""
 
+    payment_id: UUID | None = None
     order_id: str
     razorpay_order_id: str
     razorpay_key_id: str
     amount: float
+    amount_in_paise: int | None = None
     currency: str
     advertisement_id: UUID
     title: str
@@ -173,7 +287,9 @@ class AdvertisementManualPaymentRequest(BaseModel):
     transaction_id: str | None = None
     notes: str | None = None
     amount: Decimal | float | None = Field(
-        default=None, gt=0, description="Optional manual amount adjustment (Super Admin only)"
+        default=None,
+        gt=0,
+        description="Optional manual amount adjustment (Super Admin only)",
     )
     auto_approve: bool = Field(
         default=True, description="Whether to immediately approve & activate the ad"
@@ -184,6 +300,7 @@ class GuestAdPlanOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID
+    target_role: str = "GUEST"
     label: str
     description: str | None = None
     duration_type: str = "MONTHS"
@@ -235,7 +352,24 @@ class GuestAdOrderPayload(BaseModel):
 
 class GuestAdSubmitOut(BaseModel):
     advertisement: AdvertisementOut
-    payment: GuestAdOrderPayload
+    payment: GuestAdOrderPayload | None = None
+    payment_mode: str = "RAZORPAY"
+    payment_required: bool = True
+    payment_status: str = "PENDING"
+    show_approval_popup: bool = False
+    popup_title: str | None = None
+    popup_message: str | None = None
+
+
+class AdvertisementSubmitResponse(BaseModel):
+    advertisement: AdvertisementOut
+    payment_mode: str
+    payment_required: bool
+    payment_status: str
+    payment: GuestAdOrderPayload | None = None
+    show_approval_popup: bool = False
+    popup_title: str | None = None
+    popup_message: str | None = None
 
 
 class GuestAdPaymentVerifyOut(BaseModel):
@@ -257,3 +391,12 @@ class GuestAdSummaryOut(BaseModel):
     unpaid_drafts: int = 0
     total_revenue: float = 0.0
 
+
+class AdvertisementSummaryOut(BaseModel):
+    total: int = 0
+    active: int = 0
+    pending_approval: int = 0
+    rejected: int = 0
+    expired: int = 0
+    drafts: int = 0
+    total_revenue: float = 0.0

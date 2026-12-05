@@ -142,6 +142,75 @@ async def _create_default_super_admin(
     )
 
 
+async def _ensure_advertisement_schema_and_settings(session: AsyncSession) -> None:
+    """Ensure advertisement config table, plan constraints, and default rows exist."""
+    from sqlalchemy import text
+
+    await session.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key VARCHAR(100) PRIMARY KEY,
+                value JSONB NOT NULL DEFAULT '{}'::jsonb,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """
+        )
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (
+                'advertisement_settings',
+                '{"payment_mode": "TEST_BYPASS", "require_approval": true}'::jsonb,
+                now()
+            )
+            ON CONFLICT (key) DO NOTHING
+            """
+        )
+    )
+
+    # Drop legacy single-column UNIQUE(months) constraint if still present
+    has_plans_table = (
+        await session.execute(
+            text(
+                "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_name = 'advertisement_subscription_plans')"
+            )
+        )
+    ).scalar()
+    if has_plans_table:
+        await session.execute(
+            text(
+                "ALTER TABLE advertisement_subscription_plans "
+                "DROP CONSTRAINT IF EXISTS advertisement_subscription_plans_months_key"
+            )
+        )
+        await session.execute(
+            text(
+                "ALTER TABLE advertisement_subscription_plans "
+                "DROP CONSTRAINT IF EXISTS uq_advertisement_subscription_plans_months"
+            )
+        )
+        await session.execute(
+            text(
+                "ALTER TABLE advertisement_subscription_plans "
+                "ALTER COLUMN label TYPE VARCHAR(80)"
+            )
+        )
+        await session.execute(
+            text(
+                """
+                UPDATE advertisement_subscription_plans
+                   SET duration_value = months,
+                       sort_order = CASE WHEN sort_order = 0 THEN months ELSE sort_order END
+                 WHERE duration_value = 1 AND months <> 1
+                """
+            )
+        )
+
+
 async def _seed_guest_ad_plans(session: AsyncSession) -> None:
     """Seed starter guest advertisement plans once if the table exists and is empty."""
     from sqlalchemy import text
@@ -246,6 +315,7 @@ async def bootstrap_app(session_factory: async_sessionmaker[AsyncSession]) -> No
             permission_models = await _seed_permissions(session)
             role_models = await _seed_roles(session, permission_models)
             await _create_default_super_admin(session, role_models)
+            await _ensure_advertisement_schema_and_settings(session)
             await _seed_guest_ad_plans(session)
             await session.commit()
             logger.info(

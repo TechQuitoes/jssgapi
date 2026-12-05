@@ -6,7 +6,16 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, Numeric, String, Text, text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -124,6 +133,7 @@ class Advertisement(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
     submitted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    payment_mode: Mapped[str | None] = mapped_column(String(20), nullable=True)
     admin_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     advertiser: Mapped[User | None] = relationship()
@@ -137,6 +147,35 @@ class Advertisement(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
     @property
     def group_name(self) -> str | None:
         return self.group.name if self.group else None
+
+    @property
+    def plan_label(self) -> str | None:
+        if self.guest_plan_label:
+            return self.guest_plan_label
+        if self.guest_plan and self.guest_plan.label:
+            return self.guest_plan.label
+        if self.subscription_plan and self.subscription_plan.label:
+            return self.subscription_plan.label
+        if self.subscription_months:
+            suffix = "s" if self.subscription_months > 1 else ""
+            return f"{self.subscription_months} Month{suffix}"
+        return None
+
+    @property
+    def duration_type(self) -> str:
+        if self.guest_plan and self.guest_plan.duration_type:
+            return self.guest_plan.duration_type
+        if self.subscription_plan and self.subscription_plan.duration_type:
+            return self.subscription_plan.duration_type
+        return "MONTHS"
+
+    @property
+    def duration_value(self) -> int:
+        if self.guest_plan and self.guest_plan.duration_value:
+            return int(self.guest_plan.duration_value)
+        if self.subscription_plan and self.subscription_plan.duration_value:
+            return int(self.subscription_plan.duration_value)
+        return int(self.subscription_months or 1)
 
     @property
     def transaction_id(self) -> str | None:
