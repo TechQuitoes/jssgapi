@@ -80,6 +80,9 @@ DELETE = Depends(require_permission(Permission.GROUP_DELETE))
 # A GROUP_ADMIN must be able to add and remove members of its own group, which is
 # why membership management is not folded into GROUP_UPDATE (a group-settings edit).
 MANAGE_MEMBERS = Depends(require_permission(Permission.GROUP_MEMBER_MANAGE))
+# A GROUP_ADMIN may manage its own group's payment QR code without gaining
+# general group-settings edits (PATCH /groups/{group_id}).
+MANAGE_PAYMENT_QR = Depends(require_permission(Permission.GROUP_PAYMENT_QR_MANAGE))
 ASSIGN_ADMIN = Depends(require_permission(Permission.ROLE_MANAGE))
 
 
@@ -963,7 +966,7 @@ async def delete_group(
 # ── Payment QR Code Image ──────────────────────────────────────────────
 
 
-@router.post("/{group_id}/payment-qr", dependencies=[UPDATE])
+@router.post("/{group_id}/payment-qr", dependencies=[MANAGE_PAYMENT_QR])
 async def upload_payment_qr(
     group_id: UUID,
     request: Request,
@@ -1048,7 +1051,7 @@ async def upload_payment_qr(
     return ok("Payment QR image uploaded successfully", SocialGroupOut.model_validate(group))
 
 
-@router.delete("/{group_id}/payment-qr", dependencies=[UPDATE])
+@router.delete("/{group_id}/payment-qr", dependencies=[MANAGE_PAYMENT_QR])
 async def delete_payment_qr(
     group_id: UUID,
     current_user: CurrentUser,

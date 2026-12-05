@@ -54,6 +54,9 @@ class Permission:
     # Attaching and detaching members is membership management, not a group
     # settings edit, so it is gated separately from group.update.
     GROUP_MEMBER_MANAGE = "group.member_manage"
+    # Uploading/deleting a group's payment QR is allowed for its own GROUP_ADMIN
+    # as well as SUPER_ADMIN, without granting general group-settings edits.
+    GROUP_PAYMENT_QR_MANAGE = "group.payment_qr_manage"
 
     TRUSTEE_READ = "trustee.read"
     TRUSTEE_CREATE = "trustee.create"
@@ -127,6 +130,7 @@ ROLE_PERMISSIONS: dict[RoleName, set[str]] = {
         Permission.GROUP_UPDATE,
         Permission.GROUP_DELETE,
         Permission.GROUP_MEMBER_MANAGE,
+        Permission.GROUP_PAYMENT_QR_MANAGE,
         Permission.TRUSTEE_READ,
         Permission.TRUSTEE_CREATE,
         Permission.TRUSTEE_UPDATE,
@@ -183,6 +187,7 @@ ROLE_PERMISSIONS: dict[RoleName, set[str]] = {
         Permission.MEMBER_APPROVE,
         Permission.GROUP_READ,
         Permission.GROUP_MEMBER_MANAGE,
+        Permission.GROUP_PAYMENT_QR_MANAGE,
         Permission.TRUSTEE_READ,
         Permission.TRUSTEE_CREATE,
         Permission.TRUSTEE_UPDATE,
