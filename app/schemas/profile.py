@@ -32,6 +32,10 @@ class ProfileUpdate(BaseModel):
     )
     spouse_education: str | None = None
     spouse_occupation: str | None = None
+    spouse_blood_group: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("spouse_blood_group", "wife_blood_group"),
+    )
     anniversary_date: str | None = None
     family_member_count: int | str | None = None
     son_name: str | None = None

@@ -465,6 +465,12 @@ COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
         "areas of interest",
     ),
     "blood_group": ("blood group", "member blood group", "blood group member"),
+    "spouse_blood_group": (
+        "spouse blood group",
+        "wife blood group",
+        "blood group spouse",
+        "blood group of spouse",
+    ),
 }
 
 # A row cannot be imported without these (both are NOT NULL / login identity).

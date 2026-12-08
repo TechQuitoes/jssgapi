@@ -61,11 +61,18 @@ def _make_member(
 
 def test_blood_group_is_present_in_profile_schemas_and_fields():
     assert "blood_group" in PROFILE_FIELDS
+    assert "spouse_blood_group" in PROFILE_FIELDS
     assert "blood_group" in ProfileUpdate.model_fields
+    assert "spouse_blood_group" in ProfileUpdate.model_fields
     assert "blood_group" in ProfileOut.model_fields
+    assert "spouse_blood_group" in ProfileOut.model_fields
 
-    payload = ProfileUpdate(blood_group="O+")
+    payload = ProfileUpdate(blood_group="O+", spouse_blood_group="B+")
     assert payload.blood_group == "O+"
+    assert payload.spouse_blood_group == "B+"
+
+    alias_payload = ProfileUpdate(wife_blood_group="AB-")
+    assert alias_payload.spouse_blood_group == "AB-"
 
 
 def test_profile_service_reads_and_falls_back_to_member_blood_group():
@@ -82,9 +89,14 @@ def test_profile_service_reads_and_falls_back_to_member_blood_group():
     assert service.build_profile(m2).blood_group == "AB-"
 
     # 3. profile_data value takes precedence when non-None
-    m3 = _make_member(blood_group="A+", profile_data={"blood_group": "O-"})
+    m3 = _make_member(
+        blood_group="A+",
+        profile_data={"blood_group": "O-", "spouse_blood_group": "B+"},
+    )
     assert service.get_profile_dict(m3)["blood_group"] == "O-"
+    assert service.get_profile_dict(m3)["spouse_blood_group"] == "B+"
     assert service.build_profile(m3).blood_group == "O-"
+    assert service.build_profile(m3).spouse_blood_group == "B+"
 
 
 @pytest.mark.asyncio
@@ -95,13 +107,19 @@ async def test_profile_service_apply_values_syncs_and_clears_blood_group():
 
     member = _make_member(blood_group=None, profile_data={})
 
-    await service.apply_values(member, {"blood_group": "AB+"})
+    await service.apply_values(
+        member, {"blood_group": "AB+", "spouse_blood_group": "O+"}
+    )
     assert member.profile_data["blood_group"] == "AB+"
+    assert member.profile_data["spouse_blood_group"] == "O+"
     assert member.blood_group == "AB+"
 
     # Explicit null clears both profile_data and column
-    await service.apply_values(member, {"blood_group": None})
+    await service.apply_values(
+        member, {"blood_group": None, "spouse_blood_group": None}
+    )
     assert member.profile_data["blood_group"] is None
+    assert member.profile_data["spouse_blood_group"] is None
     assert member.blood_group is None
 
     # Value exceeding VARCHAR(10) stays in profile_data without overflowing column
@@ -115,22 +133,34 @@ def test_member_schemas_and_serializers_include_blood_group():
         full_name="Asha Jain",
         phone_number="9876543210",
         blood_group="O+",
+        spouse_blood_group="A+",
     )
     assert "blood_group" not in create_payload.member_columns()
+    assert "spouse_blood_group" not in create_payload.member_columns()
     assert create_payload.profile_values()["blood_group"] == "O+"
+    assert create_payload.profile_values()["spouse_blood_group"] == "A+"
 
-    update_payload = MemberUpdate(blood_group="B-")
+    update_payload = MemberUpdate(blood_group="B-", wife_blood_group="AB+")
     assert "blood_group" not in update_payload.member_columns()
-    assert update_payload.profile_values() == {"blood_group": "B-"}
+    assert "spouse_blood_group" not in update_payload.member_columns()
+    assert update_payload.profile_values() == {
+        "blood_group": "B-",
+        "spouse_blood_group": "AB+",
+    }
 
     service = ProfileService(MagicMock())
-    member = _make_member(blood_group=None, profile_data={"blood_group": "O+"})
+    member = _make_member(
+        blood_group=None,
+        profile_data={"blood_group": "O+", "spouse_blood_group": "B+"},
+    )
     out = _member_out(member)
     assert out.blood_group == "O+"
 
     item = _member_list_item(member, service)
     assert item.blood_group == "O+"
+    assert item.spouse_blood_group == "B+"
     assert item.model_dump(mode="json")["blood_group"] == "O+"
+    assert item.model_dump(mode="json")["spouse_blood_group"] == "B+"
 
 
 def test_profile_endpoints_return_and_update_blood_group():
@@ -165,17 +195,31 @@ def test_profile_endpoints_return_and_update_blood_group():
                 body = get_res.json()
                 assert body["success"] is True
                 assert body["profile"]["blood_group"] == "A+"
+                assert body["profile"]["spouse_blood_group"] is None
                 assert body["data"]["blood_group"] == "A+"
+                assert body["data"]["spouse_blood_group"] is None
 
-                put_res = client.put("/api/v1/profile", json={"blood_group": "O-"})
+                put_res = client.put(
+                    "/api/v1/profile",
+                    json={"blood_group": "O-", "spouse_blood_group": "AB+"},
+                )
                 assert put_res.status_code == 200, put_res.text
                 assert member.blood_group == "O-"
                 assert member.profile_data["blood_group"] == "O-"
+                assert member.profile_data["spouse_blood_group"] == "AB+"
 
                 get_after = client.get("/api/v1/profile")
                 assert get_after.status_code == 200, get_after.text
                 assert get_after.json()["profile"]["blood_group"] == "O-"
+                assert get_after.json()["profile"]["spouse_blood_group"] == "AB+"
                 assert get_after.json()["data"]["blood_group"] == "O-"
+                assert get_after.json()["data"]["spouse_blood_group"] == "AB+"
+
+                put_alias = client.put(
+                    "/api/v1/profile", json={"wife_blood_group": "B+"}
+                )
+                assert put_alias.status_code == 200, put_alias.text
+                assert member.profile_data["spouse_blood_group"] == "B+"
     finally:
         app.dependency_overrides.pop(get_db, None)
         app.dependency_overrides.pop(get_current_user, None)
@@ -185,3 +229,5 @@ def test_registration_sheet_maps_blood_group_header():
     index = build_column_index()
     assert match_field(index, "Blood Group") == "blood_group"
     assert match_field(index, "Member Blood Group") == "blood_group"
+    assert match_field(index, "Spouse Blood Group") == "spouse_blood_group"
+    assert match_field(index, "Wife Blood Group") == "spouse_blood_group"

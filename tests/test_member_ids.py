@@ -20,7 +20,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
@@ -28,7 +28,7 @@ from sqlalchemy.pool import NullPool
 from app.config import get_settings
 from app.core.security import hash_password
 from app.main import app
-from app.models.group import MemberIdCounter, SocialGroup
+from app.models.group import GroupMemberCounter, MemberIdCounter, SocialGroup
 from app.models.member import Member
 from app.models.user import Role, User
 from app.services.group_id_service import (
@@ -466,3 +466,73 @@ async def test_rolled_back_add_returns_its_member_id_to_the_pool():
         again = await next_member_id(session, "MP09999")
         await session.rollback()
     assert again == first
+
+
+def test_lagging_counter_advances_past_stored_member_ids(client, auth, _engine):
+    group = _create_group(client, auth, f"Lagging Counter {uuid4().hex[:8]}")
+    _create_member(client, auth, group_id=group["id"])
+    second = _create_member(client, auth, group_id=group["id"])
+    assert second["membership_number"] == group["group_id"] + "002"
+
+    # Simulate a manual SQL backfill or restore leaving the counter behind.
+    with Session(_engine) as session:
+        session.execute(
+            update(GroupMemberCounter)
+            .where(GroupMemberCounter.group_uuid == group["id"])
+            .values(last_member_seq=1)
+        )
+        session.commit()
+
+    third = _create_member(client, auth, group_id=group["id"])
+    assert third["membership_number"] == group["group_id"] + "003"
+
+
+def test_missing_counter_with_deleted_member_gap_does_not_collide(
+    client, auth, _engine
+):
+    group = _create_group(client, auth, f"Missing Counter {uuid4().hex[:8]}")
+    _create_member(client, auth, group_id=group["id"])
+    second = _create_member(client, auth, group_id=group["id"])
+    third = _create_member(client, auth, group_id=group["id"])
+    assert third["membership_number"] == group["group_id"] + "003"
+
+    # Remove the middle member (leaving 2 active members) and drop the counter row.
+    removed = client.delete(
+        f"/api/v1/groups/{group['id']}/members/{second['id']}", headers=auth
+    )
+    assert removed.status_code == 200, removed.text
+    with Session(_engine) as session:
+        session.execute(
+            delete(GroupMemberCounter).where(
+                GroupMemberCounter.group_uuid == group["id"]
+            )
+        )
+        session.commit()
+
+    fourth = _create_member(client, auth, group_id=group["id"])
+    assert fourth["membership_number"] == group["group_id"] + "004"
+
+
+def test_skips_membership_number_occupied_by_deleted_unlinked_member(
+    client, auth, _engine
+):
+    group = _create_group(client, auth, f"Deleted Collision {uuid4().hex[:8]}")
+    first = _create_member(client, auth, group_id=group["id"])
+    assert first["membership_number"] == group["group_id"] + "001"
+
+    # Soft-deleted, unlinked member still holding the next sequence number.
+    occupied_number = group["group_id"] + "002"
+    with Session(_engine) as session:
+        ghost = Member(
+            first_name="Ghost",
+            last_name="Member",
+            membership_number=occupied_number,
+            group_id=None,
+            is_deleted=True,
+        )
+        session.add(ghost)
+        session.commit()
+        _created_members.append(str(ghost.id))
+
+    second = _create_member(client, auth, group_id=group["id"])
+    assert second["membership_number"] == group["group_id"] + "003"

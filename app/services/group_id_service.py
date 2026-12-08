@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import Integer, cast, func, select
+from sqlalchemy import Integer, cast, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -435,32 +435,105 @@ async def get_group_member_count(session: AsyncSession, group_uuid: UUID) -> int
     return int(count)
 
 
-async def next_group_member_id(
+async def _highest_stored_member_sequence(
     session: AsyncSession, group: SocialGroup
-) -> str:
-    """Claim the next member sequence within a group under a row lock."""
+) -> int:
+    """Highest sequence already stored on rows linked to ``group``."""
+    prefix = group.group_id
+    if not prefix:
+        return 0
+    highest = 0
+    for model_group_col, model_num_col in (
+        (Member.group_id, Member.membership_number),
+        (MemberGroupMembership.group_id, MemberGroupMembership.membership_number),
+        (GroupMember.group_id, GroupMember.membership_number),
+    ):
+        remainder = func.substring(model_num_col, len(prefix) + 1)
+        val = (
+            await session.execute(
+                select(func.max(cast(remainder, Integer))).where(
+                    model_group_col == group.id,
+                    model_num_col.like(f"{prefix}%"),
+                    remainder.op("~")("^[0-9]{1,9}$"),
+                )
+            )
+        ).scalar()
+        if val and val > highest:
+            highest = int(val)
+
+    legacy = (
+        await session.execute(
+            select(MemberIdCounter.last_value).where(
+                MemberIdCounter.group_id == prefix
+            )
+        )
+    ).scalar_one_or_none()
+    if legacy and legacy > highest:
+        highest = int(legacy)
+    return highest
+
+
+async def _membership_number_exists(
+    session: AsyncSession, group_uuid: UUID, number: str
+) -> bool:
+    """True when ``number`` already exists on any member or membership row."""
+    stmt = select(
+        or_(
+            exists().where(Member.membership_number == number),
+            exists().where(
+                GroupMember.group_id == group_uuid,
+                GroupMember.membership_number == number,
+            ),
+            exists().where(
+                MemberGroupMembership.group_id == group_uuid,
+                MemberGroupMembership.membership_number == number,
+            ),
+        )
+    )
+    return bool((await session.execute(stmt)).scalar())
+
+
+async def _next_group_member_sequence(
+    session: AsyncSession, group: SocialGroup
+) -> int:
+    """Claim the next unique member sequence within a group under a row lock."""
     if not group.group_id:
         raise ValidationException("Target group does not have a valid group_id")
 
+    await session.execute(
+        pg_insert(GroupMemberCounter)
+        .values(group_uuid=group.id, last_member_seq=0)
+        .on_conflict_do_nothing(index_elements=[GroupMemberCounter.group_uuid])
+    )
     counter = (
         await session.execute(
             select(GroupMemberCounter)
             .where(GroupMemberCounter.group_uuid == group.id)
             .with_for_update()
         )
-    ).scalar_one_or_none()
+    ).scalar_one()
 
-    if not counter:
-        existing_count = await get_group_member_count(session, group.id)
-        counter = GroupMemberCounter(
-            group_uuid=group.id,
-            last_member_seq=existing_count,
-        )
-        session.add(counter)
-        await session.flush()
+    # Keep the counter ahead of any existing/hand-edited/soft-deleted IDs so a
+    # lagging or newly seeded counter never reissues an occupied member ID.
+    highest = await _highest_stored_member_sequence(session, group)
+    seq = max(counter.last_member_seq, highest) + 1
+    while await _membership_number_exists(
+        session, group.id, format_member_id(group.group_id, seq)
+    ):
+        seq += 1
 
-    counter.last_member_seq += 1
-    return format_member_id(group.group_id, counter.last_member_seq)
+    counter.last_member_seq = seq
+    return seq
+
+
+async def next_group_member_id(
+    session: AsyncSession, group: SocialGroup
+) -> str:
+    """Claim the next member sequence within a group under a row lock."""
+    if not group.group_id:
+        raise ValidationException("Target group does not have a valid group_id")
+    seq = await _next_group_member_sequence(session, group)
+    return format_member_id(group.group_id, seq)
 
 
 def format_member_id(group_id: str, sequence: int) -> str:
@@ -495,23 +568,7 @@ async def next_member_sequence(session: AsyncSession, group_id: str) -> int:
     )
     group = result.scalar_one_or_none()
     if group is not None:
-        counter = (
-            await session.execute(
-                select(GroupMemberCounter)
-                .where(GroupMemberCounter.group_uuid == group.id)
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if not counter:
-            existing_count = await get_group_member_count(session, group.id)
-            counter = GroupMemberCounter(
-                group_uuid=group.id,
-                last_member_seq=existing_count,
-            )
-            session.add(counter)
-            await session.flush()
-        counter.last_member_seq += 1
-        return counter.last_member_seq
+        return await _next_group_member_sequence(session, group)
 
     # Fallback to member_id_counters
     statement = (
