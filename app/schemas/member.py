@@ -83,7 +83,6 @@ class MemberCreate(ProfileUpdate):
     last_name: str | None = None
     gender: str | None = None
     date_of_birth: DateOfBirth = None
-    blood_group: str | None = None
     profile_photo_url: str | None = None
     profile_photo_thumb_url: str | None = None
     contact_email: str | None = None
@@ -156,7 +155,6 @@ class MemberUpdate(ProfileUpdate):
     last_name: str | None = None
     gender: str | None = None
     date_of_birth: DateOfBirth = None
-    blood_group: str | None = None
     profile_photo_url: str | None = None
     profile_photo_thumb_url: str | None = None
     contact_email: str | None = None

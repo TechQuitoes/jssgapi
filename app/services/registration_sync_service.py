@@ -464,6 +464,7 @@ COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
         "interest field",
         "areas of interest",
     ),
+    "blood_group": ("blood group", "member blood group", "blood group member"),
 }
 
 # A row cannot be imported without these (both are NOT NULL / login identity).
@@ -947,6 +948,7 @@ class RegistrationSyncService:
             "last_name": truncate(last_name, 100)
             or truncate((row.full_name or "").split()[0], 100),
             "date_of_birth": row.member_dob,
+            "blood_group": truncate(row.values.get("blood_group"), 10),
             "contact_phone": truncate(row.phone, PHONE_MAX),
             "contact_email": truncate(row.email, EMAIL_MAX),
             "address_line": truncate(row.values.get("address"), ADDRESS_MAX),
@@ -1500,6 +1502,7 @@ class RegistrationSyncService:
             first_name=columns["first_name"],
             last_name=columns["last_name"],
             date_of_birth=columns["date_of_birth"],
+            blood_group=columns["blood_group"],
             contact_phone=columns["contact_phone"],
             contact_email=columns["contact_email"],
             address_line=columns["address_line"],

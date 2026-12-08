@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, status
@@ -18,6 +19,7 @@ from app.core.responses import error_response
 from app.database import async_session_factory, engine
 from app.services.bootstrap_service import bootstrap_app
 from app.services.media_storage import validate_storage_configuration
+from app.workers.celebration_scheduler import CelebrationScheduler
 
 settings = get_settings()
 logger = logging.getLogger(__name__)
@@ -39,9 +41,19 @@ async def lifespan(app: FastAPI):
         await bootstrap_app(async_session_factory)
     else:
         logger.info("Startup bootstrap skipped (AUTO_BOOTSTRAP_ON_STARTUP=false)")
+    scheduler: CelebrationScheduler | None = None
+    if (
+        settings.celebration_scheduler_enabled
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+        and not os.environ.get("VERCEL")
+    ):
+        scheduler = CelebrationScheduler(async_session_factory)
+        scheduler.start()
     try:
         yield
     finally:
+        if scheduler is not None:
+            await scheduler.stop()
         await redis_client.close()
         await engine.dispose()
 

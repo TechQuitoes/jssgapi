@@ -225,6 +225,21 @@ class Settings(BaseSettings):
     razorpay_webhook_secret: str = ""
     group_member_rate: float = 100.0
 
+    # WhatsApp Business Cloud API (Meta Graph API)
+    whatsapp_api_base_url: str = "https://graph.facebook.com"
+    whatsapp_api_version: str = "v21.0"
+    whatsapp_phone_number_id: str = ""
+    whatsapp_access_token: str = ""
+    whatsapp_birthday_template_name: str = ""
+    whatsapp_anniversary_template_name: str = ""
+    whatsapp_template_language: str = "hi"
+    whatsapp_timeout_seconds: float = 10.0
+
+    # Celebration Auto-Wish Scheduler & Cron
+    celebration_scheduler_enabled: bool = True
+    celebration_scheduler_poll_seconds: int = 30
+    cron_secret: str = ""
+
     # CORS
     cors_origins: str = "http://localhost:3000,http://localhost:5173"
 

@@ -183,6 +183,7 @@ def test_profile_get_returns_the_complete_shape(client: TestClient):
         assert set(body["profile"]) == {
             "full_name",
             "member_dob",
+            "blood_group",
             "member_photo_link",
             "spouse_name",
             "spouse_mobile",
@@ -298,6 +299,7 @@ def test_profile_update_accepts_all_profile_fields(client: TestClient):
     values = {
         "full_name": "Full Profile Name",
         "member_dob": "1980-01-02",
+        "blood_group": "O+",
         "member_photo_link": "https://cdn.example.test/member.jpg",
         "spouse_name": "Spouse Name",
         "spouse_mobile": "+91 90000 00001",

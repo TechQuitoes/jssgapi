@@ -49,6 +49,7 @@ DATE_PROFILE_FIELDS = frozenset(
 PROFILE_FIELDS = (
     "full_name",
     "member_dob",
+    "blood_group",
     "member_photo_link",
     "spouse_name",
     "spouse_mobile",
@@ -406,6 +407,12 @@ class ProfileService:
         profile_data = member.profile_data or {}
         for field, value in profile_data.items():
             if field in PROFILE_FIELDS:
+                if (
+                    field == "blood_group"
+                    and value is None
+                    and values.get("blood_group") is not None
+                ):
+                    continue
                 values[field] = _as_string(value)
         for canonical, legacy in PROFILE_FIELD_PAIRS:
             for source in (canonical, legacy):
@@ -554,6 +561,7 @@ class ProfileService:
         return {
             "full_name": _as_string(full_name),
             "member_dob": format_to_dd_mm_yyyy(member.date_of_birth),
+            "blood_group": member.blood_group,
             "member_photo_link": member.profile_photo_url,
             "spouse_name": spouse.name if spouse else None,
             "spouse_mobile": spouse.contact_phone if spouse else None,
@@ -618,6 +626,8 @@ class ProfileService:
                 parsed = _parse_date(values["member_dob"])
                 if parsed is not None:
                     member.date_of_birth = parsed
+        if "blood_group" in values:
+            _set_string_value(member, "blood_group", values["blood_group"], 10)
         if "member_photo_link" in values:
             member.profile_photo_url = values["member_photo_link"]
         if "member_occupation" in values:

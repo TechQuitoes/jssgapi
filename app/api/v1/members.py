@@ -90,6 +90,8 @@ def _member_out(member: Member) -> MemberOut:
     out.social_group_association_name = raw_profile_group or out.group_name
     out.member_id = member.id
     out.status = member.membership_status
+    if not out.blood_group:
+        out.blood_group = (member.profile_data or {}).get("blood_group")
 
     is_guest = (
         (member.profile_data or {}).get("tag") == "GUEST"

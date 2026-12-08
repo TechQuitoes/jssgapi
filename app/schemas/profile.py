@@ -16,6 +16,7 @@ class ProfileUpdate(BaseModel):
 
     full_name: str | None = None
     member_dob: str | None = None
+    blood_group: str | None = None
     member_photo_link: str | None = Field(
         default=None,
         validation_alias=AliasChoices("member_photo_link", "member_photo_url"),

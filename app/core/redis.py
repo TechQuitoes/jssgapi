@@ -583,8 +583,18 @@ redis_client = UnifiedRedisClient()
 
 
 # Cache Invalidation Helpers
+def _clear_in_memory_celebration_cache() -> None:
+    try:
+        from app.services.celebration_service import clear_celebration_cache
+
+        clear_celebration_cache()
+    except Exception:
+        pass
+
+
 async def invalidate_member_cache() -> None:
     """Invalidate all member list caches, celebrations, and dashboard counts."""
+    _clear_in_memory_celebration_cache()
     await redis_client.delete_pattern("cache:members:*")
     await redis_client.delete_pattern("cache:dashboard:*")
     await redis_client.delete_pattern("cache:celebrations:*")
@@ -592,6 +602,7 @@ async def invalidate_member_cache() -> None:
 
 async def invalidate_group_cache() -> None:
     """Invalidate all group list caches, celebrations, and dashboard counts."""
+    _clear_in_memory_celebration_cache()
     await redis_client.delete_pattern("cache:groups:*")
     await redis_client.delete_pattern("cache:dashboard:*")
     await redis_client.delete_pattern("cache:celebrations:*")

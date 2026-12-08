@@ -7,6 +7,7 @@ from app.models.advertisement_subscription_plan import (  # noqa: F401
 from app.models.app_setting import AppSetting  # noqa: F401
 from app.models.audit_log import AuditLog  # noqa: F401
 from app.models.base import Base  # noqa: F401
+from app.models.celebration_wish_log import CelebrationWishLog  # noqa: F401
 from app.models.event import Event  # noqa: F401
 from app.models.event_group import EventGroup  # noqa: F401
 from app.models.event_image import EventImage  # noqa: F401

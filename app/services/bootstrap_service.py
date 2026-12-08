@@ -211,6 +211,84 @@ async def _ensure_advertisement_schema_and_settings(session: AsyncSession) -> No
         )
 
 
+async def _ensure_celebration_schema_and_settings(session: AsyncSession) -> None:
+    """Ensure celebration settings seed and celebration_wish_logs table exist."""
+    import json
+
+    from sqlalchemy import text
+
+    from app.services.celebration_service import DEFAULT_CELEBRATION_SETTINGS
+
+    await session.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key VARCHAR(100) PRIMARY KEY,
+                value JSONB NOT NULL DEFAULT '{}'::jsonb,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """
+        )
+    )
+    await session.execute(
+        text(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (:k, CAST(:val AS jsonb), now())
+            ON CONFLICT (key) DO NOTHING
+            """
+        ),
+        {
+            "k": "celebration_settings",
+            "val": json.dumps(DEFAULT_CELEBRATION_SETTINGS, ensure_ascii=False),
+        },
+    )
+    await session.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS celebration_wish_logs (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                member_id UUID NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+                occasion VARCHAR(32) NOT NULL,
+                wish_date DATE NOT NULL,
+                recipient_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+                recipient_phone VARCHAR(30),
+                push_sent BOOLEAN NOT NULL DEFAULT false,
+                in_app_saved BOOLEAN NOT NULL DEFAULT false,
+                whatsapp_sent BOOLEAN NOT NULL DEFAULT false,
+                status VARCHAR(32) NOT NULL DEFAULT 'SENT',
+                error_details TEXT,
+                details JSONB,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                created_by UUID,
+                updated_by UUID,
+                CONSTRAINT uq_celebration_wish_logs_member_occasion_date
+                    UNIQUE (member_id, occasion, wish_date)
+            )
+            """
+        )
+    )
+    await session.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_celebration_wish_logs_member_id "
+            "ON celebration_wish_logs (member_id)"
+        )
+    )
+    await session.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_celebration_wish_logs_wish_date "
+            "ON celebration_wish_logs (wish_date)"
+        )
+    )
+    await session.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_celebration_wish_logs_recipient_user_id "
+            "ON celebration_wish_logs (recipient_user_id)"
+        )
+    )
+
+
 async def _seed_guest_ad_plans(session: AsyncSession) -> None:
     """Seed starter guest advertisement plans once if the table exists and is empty."""
     from sqlalchemy import text
@@ -316,6 +394,7 @@ async def bootstrap_app(session_factory: async_sessionmaker[AsyncSession]) -> No
             role_models = await _seed_roles(session, permission_models)
             await _create_default_super_admin(session, role_models)
             await _ensure_advertisement_schema_and_settings(session)
+            await _ensure_celebration_schema_and_settings(session)
             await _seed_guest_ad_plans(session)
             await session.commit()
             logger.info(
