@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.core.jwt import decode_access_token
 from app.core.permissions import require_permission as check_permission
-from app.core.security import bearer_scheme
+from app.core.security import bearer_scheme, is_token_version_valid
 from app.database import get_db
 from app.models.user import User
 from app.repositories.user_repository import UserRepository
@@ -41,10 +41,16 @@ async def get_current_user(
         )
     user_repo = UserRepository(db)
     user = await user_repo.get_by_id(UUID(user_id))
-    if user is None:
+    if user is None or user.is_deleted:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found",
+        )
+    if not is_token_version_valid(payload, user.token_version):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token has been invalidated. Please log in again.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     if not user.is_active:
         raise HTTPException(
@@ -70,7 +76,9 @@ async def get_optional_user(
         user = await UserRepository(db).get_by_id(UUID(user_id))
     except ValueError:
         return None
-    if user is None or not user.is_active:
+    if user is None or user.is_deleted or not user.is_active:
+        return None
+    if not is_token_version_valid(payload, user.token_version):
         return None
     return user
 

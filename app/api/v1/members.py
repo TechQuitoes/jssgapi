@@ -1022,7 +1022,8 @@ async def delete_member(member_id: UUID, current_user: CurrentUser, db: DBSessio
     await repo.delete(member)
     await memberships.detach_member(db, member)
     if member.user_id:
-        user = await UserRepository(db).get_by_id(member.user_id)
+        user_repo = UserRepository(db)
+        user = await user_repo.get_by_id(member.user_id)
         if user:
             user.group_id = None
             user.is_active = False
@@ -1034,6 +1035,7 @@ async def delete_member(member_id: UUID, current_user: CurrentUser, db: DBSessio
                 ga_role = ga_res.scalar_one_or_none()
                 if ga_role and user.role_id == ga_role.id:
                     user.role_id = member_role.id
+            await user_repo.revoke_all_user_tokens(user)
     await MemberPhotoService(db).remove_all(member)
     await db.flush()
     await invalidate_member_cache()

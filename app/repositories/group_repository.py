@@ -335,6 +335,7 @@ class GroupRepository(BaseRepository[SocialGroup]):
         )
         from app.core.constants import RoleName
         from app.models.user import Role, User
+        from app.repositories.user_repository import UserRepository
         from app.services.member_group_service import (
             clear_admin_post_holder_markers,
             sync_group_member_role,
@@ -358,6 +359,7 @@ class GroupRepository(BaseRepository[SocialGroup]):
                 .where(User.group_id == group.id)
                 .values(role_id=member_role_id, group_id=None)
             )
+        await UserRepository(self.session).revoke_all_tokens_for_user_ids(demoted_user_ids)
         for uid in demoted_user_ids:
             await sync_group_member_role(
                 self.session, uid, RoleName.MEMBER.value, group_id=group.id

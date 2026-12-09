@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC
+from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.user import RefreshToken, User
@@ -75,7 +75,37 @@ class UserRepository(BaseRepository[User]):
         )
         token = result.scalar_one_or_none()
         if token and token.revoked_at is None:
-            from datetime import datetime
-
             token.revoked_at = datetime.now(UTC)
             await self.session.flush()
+
+    async def revoke_all_user_tokens(self, user: User) -> None:
+        """Invalidate all active access and refresh tokens for a user."""
+        user.token_version = (user.token_version or 1) + 1
+        await self.session.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id == user.id,
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=datetime.now(UTC))
+        )
+        await self.session.flush()
+
+    async def revoke_all_tokens_for_user_ids(self, user_ids: list[uuid.UUID]) -> None:
+        """Invalidate all active access and refresh tokens for the given user IDs."""
+        if not user_ids:
+            return
+        await self.session.execute(
+            update(User)
+            .where(User.id.in_(user_ids))
+            .values(token_version=User.token_version + 1)
+        )
+        await self.session.execute(
+            update(RefreshToken)
+            .where(
+                RefreshToken.user_id.in_(user_ids),
+                RefreshToken.revoked_at.is_(None),
+            )
+            .values(revoked_at=datetime.now(UTC))
+        )
+        await self.session.flush()

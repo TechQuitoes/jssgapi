@@ -165,6 +165,9 @@ async def change_user_role(
     if role is None:
         raise BadRequestException("A role is required")
 
+    old_role_id = user.role_id
+    old_group_id = user.group_id
+
     if role.name == RoleName.GROUP_ADMIN.value:
         if body.group_id is None:
             raise BadRequestException(
@@ -196,6 +199,8 @@ async def change_user_role(
         raise BadRequestException("You cannot remove your own administrator role")
 
     user.role_id = role.id
+    if old_role_id != role.id or old_group_id != user.group_id:
+        await repo.revoke_all_user_tokens(user)
     await db.flush()
     await db.refresh(user)
     await AuditService(db).log(

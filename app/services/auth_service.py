@@ -29,6 +29,7 @@ from app.core.security import (
     create_refresh_token,
     decode_refresh_token,
     hash_password,
+    is_token_version_valid,
     verify_password,
 )
 from app.integrations.firebase import verify_id_token as firebase_verify_id_token
@@ -599,7 +600,9 @@ class AuthService:
         await self.session.refresh(user)
 
         return {
-            "access_token": create_access_token(subject=str(user.id)),
+            "access_token": create_access_token(
+                subject=str(user.id), token_version=user.token_version or 1
+            ),
             "token_type": "bearer",
         }
 
@@ -776,8 +779,13 @@ class AuthService:
             raise UnauthorizedException("Refresh token has been revoked or expired")
 
         user = await self.users.get_by_id(stored.user_id)
-        if user is None or not user.is_active:
+        if user is None or user.is_deleted or not user.is_active:
             raise UnauthorizedException("User account is not active")
+
+        if not is_token_version_valid(payload, user.token_version):
+            raise UnauthorizedException(
+                "Session invalidated due to account changes. Please log in again."
+            )
 
         stored.revoked_at = datetime.now(UTC)
         await self.session.flush()
@@ -909,8 +917,9 @@ class AuthService:
         ip_address: str | None,
         user_agent: str | None,
     ) -> dict:
-        access_token = create_access_token(subject=str(user.id))
-        refresh_token = create_refresh_token(subject=str(user.id))
+        tv = user.token_version or 1
+        access_token = create_access_token(subject=str(user.id), token_version=tv)
+        refresh_token = create_refresh_token(subject=str(user.id), token_version=tv)
 
         payload = decode_refresh_token(refresh_token)
         expires_at = (

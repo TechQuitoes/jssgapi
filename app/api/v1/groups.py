@@ -171,10 +171,14 @@ async def _assign_default_group_admin(
                 f"Phone number '{admin_phone_number}' is already assigned to group '{g_title}'. "
                 "Please use a different phone number for this group admin."
             )
+        old_role_id = user.role_id
+        old_group_id = user.group_id
         user.role_id = role.id
         user.group_id = group.id
         if admin_password and admin_password.strip():
             user.password_hash = hash_password(admin_password.strip())
+        if old_role_id != role.id or old_group_id != user.group_id:
+            await user_repo.revoke_all_user_tokens(user)
         await db.flush()
         await db.refresh(user)
 
@@ -696,8 +700,12 @@ async def assign_group_admin(group_id: UUID, body: GroupAdminAssignment, db: DBS
     if not user.is_active:
         raise BadRequestException("Cannot assign an inactive account as a Group Admin")
 
+    old_role_id = user.role_id
+    old_group_id = user.group_id
     user.role_id = role.id
     user.group_id = group_id
+    if old_role_id != role.id or old_group_id != user.group_id:
+        await user_repo.revoke_all_user_tokens(user)
     await db.flush()
     await db.refresh(user)
 
@@ -758,7 +766,8 @@ async def remove_group_admin(group_id: UUID, user_id: UUID, db: DBSession):
     group = await GroupRepository(db).get_by_id(group_id)
     if group is None:
         raise NotFoundException("Group", str(group_id))
-    user = await UserRepository(db).get_by_id(user_id)
+    user_repo = UserRepository(db)
+    user = await user_repo.get_by_id(user_id)
     if user is None:
         raise NotFoundException("User", str(user_id))
     if user.group_id != group_id:
@@ -767,6 +776,7 @@ async def remove_group_admin(group_id: UUID, user_id: UUID, db: DBSession):
     role = await _resolve_role(db, RoleName.MEMBER.value)
     user.role_id = role.id
     user.group_id = None
+    await user_repo.revoke_all_user_tokens(user)
     await db.flush()
     await db.refresh(user)
     await memberships.sync_group_member_role(

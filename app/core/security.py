@@ -40,6 +40,7 @@ def create_access_token(
     subject: str,
     extra_claims: dict | None = None,
     expires_delta: timedelta | None = None,
+    token_version: int = 1,
 ) -> str:
     now = datetime.now(UTC)
     expire = now + (
@@ -51,13 +52,14 @@ def create_access_token(
         "iat": now,
         "exp": expire,
         "type": "access",
+        "tv": token_version,
     }
     if extra_claims:
         payload.update(extra_claims)
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def create_refresh_token(subject: str) -> str:
+def create_refresh_token(subject: str, token_version: int = 1) -> str:
     now = datetime.now(UTC)
     expire = now + timedelta(days=settings.refresh_token_expire_days)
     payload = {
@@ -66,6 +68,7 @@ def create_refresh_token(subject: str) -> str:
         "iat": now,
         "exp": expire,
         "type": "refresh",
+        "tv": token_version,
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
@@ -96,3 +99,11 @@ def decode_refresh_token(token: str) -> dict | None:
         return payload
     except JWTError:
         return None
+
+
+def is_token_version_valid(payload: dict, user_token_version: int | None) -> bool:
+    """Return True iff the JWT's ``tv`` claim matches the user's token_version."""
+    token_tv = payload.get("tv", 1)
+    if isinstance(token_tv, bool) or not isinstance(token_tv, int):
+        return False
+    return token_tv == (user_token_version or 1)
