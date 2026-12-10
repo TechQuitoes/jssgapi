@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import io
 import uuid
+from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.core.constants import PaymentStatus, PaymentWorkflow
+from app.core.constants import PaymentStatus, PaymentWorkflow, RoleName
 from app.models.payment import Payment
 from app.models.receipt import Receipt, ReceiptCounter
+from app.models.user import Role, User
 from app.services.pdf_receipt_generator import PDFReceiptGenerator, format_amount_in_words
 from app.services.receipt_service import ReceiptService, _format_short_fy
 
@@ -35,13 +37,13 @@ def test_amount_to_words():
 def test_generate_fee_receipt_pdf():
     pdf_bytes = PDFReceiptGenerator.generate_receipt_pdf(
         receipt_type="FEE",
-        receipt_number="JSSG/FEE/26-27/0001",
+        receipt_number="JSSG_annual_10122026_0001",
         financial_year="2026-2027",
         amount=5000.0,
         currency="INR",
         payer_name="Rahul Jain",
         payer_phone="9876543210",
-        group_name="JSSG Indore Main",
+        group_name="JSSG Indore Main & Youth",
         purpose="Annual Central Federation Affiliation Fee",
         payment_method="ONLINE (Razorpay)",
         order_id="order_fee_12345",
@@ -51,20 +53,19 @@ def test_generate_fee_receipt_pdf():
     )
     assert isinstance(pdf_bytes, bytes)
     assert len(pdf_bytes) > 2000
-    # PDF magic number %PDF-
     assert pdf_bytes.startswith(b"%PDF-")
 
 
 def test_generate_donation_receipt_pdf():
     pdf_bytes = PDFReceiptGenerator.generate_receipt_pdf(
         receipt_type="DONATION",
-        receipt_number="JSSG/DON/26-27/0001",
+        receipt_number="JSSG_don_10122026_0001",
         financial_year="2026-2027",
         amount=2100.0,
         currency="INR",
         payer_name="Amit Shah",
         payer_phone="9123456780",
-        purpose="Shiksha Sahayog Fund",
+        purpose="Shiksha & Seva Sahayog Fund",
         payment_method="UPI",
         order_id="order_don_12345",
         transaction_id="pay_don_67890",
@@ -74,9 +75,28 @@ def test_generate_donation_receipt_pdf():
     assert pdf_bytes.startswith(b"%PDF-")
 
 
+def test_generate_advertisement_receipt_pdf():
+    pdf_bytes = PDFReceiptGenerator.generate_receipt_pdf(
+        receipt_type="ADVERTISEMENT",
+        receipt_number="JSSG_adv_10122026_0001",
+        financial_year="2026-2027",
+        amount=3500.0,
+        currency="INR",
+        payer_name="Mahaveer Jewellers & Sons",
+        payer_phone="9876501234",
+        purpose="Advertisement: Festive Gold Offer",
+        payment_method="ONLINE (Razorpay)",
+        order_id="order_adv_12345",
+        transaction_id="pay_adv_67890",
+    )
+    assert isinstance(pdf_bytes, bytes)
+    assert len(pdf_bytes) > 2000
+    assert pdf_bytes.startswith(b"%PDF-")
+
+
 @pytest.mark.asyncio
 async def test_receipt_service_workflow_distinction():
-    """Verify that FEE vs DONATION series are assigned correctly based on payment workflow."""
+    """Verify DONATION, FEE (annual), and ADVERTISEMENT number formats and series."""
     mock_session = AsyncMock()
     mock_res = MagicMock()
     mock_res.scalar_one_or_none.return_value = None
@@ -85,8 +105,10 @@ async def test_receipt_service_workflow_distinction():
 
     # Mock receipt repo
     service.receipts.get_by_payment_id = AsyncMock(return_value=None)
-    service.receipts.allocate_next_number = AsyncMock(return_value=1)
+    service.receipts.allocate_next_number = AsyncMock(side_effect=[1, 2, 3])
     service.receipts.create = AsyncMock(side_effect=lambda **kwargs: Receipt(**kwargs))
+
+    paid_dt = datetime(2026, 12, 10, 6, 30, tzinfo=timezone.utc)  # 10-12-2026 IST
 
     # Mock storage
     with patch("app.services.receipt_service.get_storage") as mock_storage_factory:
@@ -104,16 +126,17 @@ async def test_receipt_service_workflow_distinction():
             status=PaymentStatus.SUCCESS.value,
             provider="razorpay",
             provider_reference="pay_don_001",
+            paid_at=paid_dt,
             workflow=PaymentWorkflow.MEMBER_CONTRIBUTION.value,
             provider_metadata='{"donor_name": "Suresh Jain", "purpose": "General Contribution"}',
         )
 
         don_receipt = await service.get_or_create_receipt(don_payment)
         assert don_receipt.receipt_type == "DONATION"
-        assert "DON" in don_receipt.receipt_number
+        assert don_receipt.receipt_number == "JSSG_don_10122026_0001"
         assert don_receipt.amount == Decimal("1100.00")
 
-        # 2. Test Group Fee Payment
+        # 2. Test Annual Group Fee Payment
         fee_payment = Payment(
             id=uuid.uuid4(),
             order_id="order_fee_001",
@@ -122,14 +145,34 @@ async def test_receipt_service_workflow_distinction():
             status=PaymentStatus.SUCCESS.value,
             provider="razorpay",
             provider_reference="pay_fee_001",
+            paid_at=paid_dt,
             workflow=PaymentWorkflow.SUPER_ADMIN_CHECKOUT.value,
             provider_metadata='{"group_name": "Jaipur Chapter"}',
         )
 
         fee_receipt = await service.get_or_create_receipt(fee_payment)
         assert fee_receipt.receipt_type == "FEE"
-        assert "FEE" in fee_receipt.receipt_number
+        assert fee_receipt.receipt_number == "JSSG_annual_10122026_0002"
         assert fee_receipt.amount == Decimal("5000.00")
+
+        # 3. Test Advertisement Payment
+        ad_payment = Payment(
+            id=uuid.uuid4(),
+            order_id="order_adv_001",
+            amount=Decimal("2500.00"),
+            currency="INR",
+            status=PaymentStatus.SUCCESS.value,
+            provider="razorpay",
+            provider_reference="pay_adv_001",
+            paid_at=paid_dt,
+            workflow=PaymentWorkflow.GUEST_ADVERTISEMENT.value,
+            provider_metadata='{"person_name": "Kiran Mehta", "title": "Diwali Ad"}',
+        )
+
+        ad_receipt = await service.get_or_create_receipt(ad_payment)
+        assert ad_receipt.receipt_type == "ADVERTISEMENT"
+        assert ad_receipt.receipt_number == "JSSG_adv_10122026_0003"
+        assert ad_receipt.amount == Decimal("2500.00")
 
 
 @pytest.mark.asyncio
@@ -346,3 +389,129 @@ async def test_notification_message_formatting():
         assert "Hariom ji" in admin_fee_notif.body
         assert "Bhopal Chapter" in admin_fee_notif.body
         assert "100" in admin_fee_notif.body
+
+
+def test_download_by_new_receipt_number_sets_default_filename():
+    """Downloading by JSSG_don_ddmmyyyy_seq sets exact filename in Content-Disposition."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.database import get_db
+
+    fake_receipt = Receipt(
+        id=uuid.uuid4(),
+        payment_id=uuid.uuid4(),
+        receipt_number="JSSG_don_10122026_0001",
+        receipt_type="DONATION",
+        financial_year="2026-2027",
+        amount=Decimal("1100.00"),
+        currency="INR",
+    )
+
+    mock_db = AsyncMock()
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    try:
+        with patch("app.main.bootstrap_app", new_callable=AsyncMock), \
+             patch("app.main.redis_client.init", new_callable=AsyncMock), \
+             patch("app.main.redis_client.close", new_callable=AsyncMock), \
+             patch("app.services.receipt_service.ReceiptService.get_by_receipt_number", new_callable=AsyncMock) as mock_get_rc, \
+             patch("app.services.receipt_service.ReceiptService.get_receipt_pdf_bytes", new_callable=AsyncMock) as mock_pdf:
+
+            mock_get_rc.return_value = fake_receipt
+            mock_pdf.return_value = (b"%PDF-1.4 Fake", "JSSG_don_10122026_0001.pdf")
+
+            with TestClient(app) as client:
+                res = client.get("/api/v1/payments/receipts/JSSG_don_10122026_0001/download")
+                assert res.status_code == 200
+                assert res.headers["content-type"] == "application/pdf"
+                assert res.headers["content-disposition"] == 'attachment; filename="JSSG_don_10122026_0001.pdf"'
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+def test_separated_mobile_my_and_admin_all_endpoints():
+    """Verify Mobile App (/my) and Admin Panel (/admin/*) receipt endpoints & role scoping."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.database import get_db
+    from app.dependencies import get_current_user
+
+    def _make_user(role_name: RoleName, group_id: uuid.UUID | None = None) -> User:
+        role = Role(id=uuid.uuid4(), name=role_name.value)
+        u = User(
+            id=uuid.uuid4(),
+            full_name=f"{role_name.value} User",
+            phone_number="+919999999999",
+            password_hash="h",
+            role_id=role.id,
+            group_id=group_id,
+        )
+        u.role = role
+        return u
+
+    member_user = _make_user(RoleName.MEMBER)
+    group_admin_user = _make_user(RoleName.GROUP_ADMIN, group_id=uuid.uuid4())
+    super_admin_user = _make_user(RoleName.SUPER_ADMIN, group_id=uuid.uuid4())
+
+    current = {"user": member_user}
+    mock_db = AsyncMock()
+    app.dependency_overrides[get_db] = lambda: mock_db
+    app.dependency_overrides[get_current_user] = lambda: current["user"]
+
+    pagination_stub = {"page": 1, "page_size": 20, "total": 0, "total_pages": 0}
+
+    try:
+        with patch("app.main.bootstrap_app", new_callable=AsyncMock), \
+             patch("app.main.redis_client.init", new_callable=AsyncMock), \
+             patch("app.main.redis_client.close", new_callable=AsyncMock), \
+             patch("app.services.payment_service.PaymentService.list_contributions", new_callable=AsyncMock) as mock_contrib, \
+             patch("app.services.payment_service.PaymentService.list_annual_fee_payments", new_callable=AsyncMock) as mock_annual, \
+             patch("app.services.payment_service.PaymentService.list_advertisement_payments", new_callable=AsyncMock) as mock_ads:
+
+            mock_contrib.return_value = ([], pagination_stub)
+            mock_annual.return_value = ([], pagination_stub)
+            mock_ads.return_value = ([], pagination_stub)
+
+            with TestClient(app) as client:
+                # 1. MEMBER: can access /contributions/my and /advertisements/my, blocked from /annual/my and /admin/*
+                current["user"] = member_user
+                assert client.get("/api/v1/payments/contributions/my").status_code == 200
+                assert mock_contrib.call_args.kwargs["my_only"] is True
+                assert client.get("/api/v1/payments/advertisements/my").status_code == 200
+                assert mock_ads.call_args.kwargs["my_only"] is True
+                assert client.get("/api/v1/payments/annual/my").status_code == 403
+                assert client.get("/api/v1/payments/admin/annual").status_code == 403
+                assert client.get("/api/v1/payments/admin/contributions").status_code == 403
+                assert client.get("/api/v1/payments/admin/advertisements").status_code == 403
+
+                # 2. GROUP_ADMIN: can access /annual/my, /contributions/my, /advertisements/my; blocked from /admin/*
+                current["user"] = group_admin_user
+                assert client.get("/api/v1/payments/annual/my").status_code == 200
+                assert mock_annual.call_args.kwargs["my_only"] is True
+                assert client.get("/api/v1/payments/contributions/my").status_code == 200
+                assert mock_contrib.call_args.kwargs["my_only"] is True
+                assert client.get("/api/v1/payments/admin/annual").status_code == 403
+                assert client.get("/api/v1/payments/admin/contributions").status_code == 403
+                assert client.get("/api/v1/payments/admin/advertisements").status_code == 403
+
+                # 3. SUPER_ADMIN:
+                #    - Mobile app (/my) passes my_only=True (GPay style personal/own-group view)
+                #    - Admin panel (/admin/*) passes my_only=False (all groups view)
+                current["user"] = super_admin_user
+                assert client.get("/api/v1/payments/annual/my").status_code == 200
+                assert mock_annual.call_args.kwargs["my_only"] is True
+
+                assert client.get("/api/v1/payments/contributions/my").status_code == 200
+                assert mock_contrib.call_args.kwargs["my_only"] is True
+
+                assert client.get("/api/v1/payments/admin/annual").status_code == 200
+                assert mock_annual.call_args.kwargs["my_only"] is False
+
+                assert client.get("/api/v1/payments/admin/contributions").status_code == 200
+                assert mock_contrib.call_args.kwargs["my_only"] is False
+
+                assert client.get("/api/v1/payments/admin/advertisements").status_code == 200
+                assert mock_ads.call_args.kwargs["my_only"] is False
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_current_user, None)

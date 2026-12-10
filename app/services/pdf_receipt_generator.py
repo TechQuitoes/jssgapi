@@ -1,16 +1,18 @@
 """PDF Receipt Generation Service using ReportLab.
 
 Generates professional, publication-quality A4 PDF receipts for:
-1. Annual Group Membership / Federation Fees (Series: FEE)
-2. Voluntary Contributions / Donations / Sahayog (Series: DON)
+1. Annual Group Membership / Federation Fees (FEE)
+2. Voluntary Contributions / Donations / Sahayog (DONATION)
+3. Advertisement Subscriptions (ADVERTISEMENT)
 """
 
 from __future__ import annotations
 
 import io
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from reportlab.lib.colors import HexColor, white
 from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
@@ -26,6 +28,18 @@ from reportlab.platypus import (
     Table,
     TableStyle,
 )
+
+try:
+    _IST = ZoneInfo("Asia/Kolkata")
+except Exception:
+    _IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _format_ist_datetime(dt: datetime | None) -> str:
+    target = dt or datetime.now(timezone.utc)
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    return target.astimezone(_IST).strftime("%d-%b-%Y, %I:%M %p")
 
 
 def _number_to_words_indian(num: int) -> str:
@@ -135,29 +149,48 @@ class PDFReceiptGenerator:
 
         content_width = A4[0] - 28 * mm
         styles = getSampleStyleSheet()
+        rtype = receipt_type.upper()
 
-        # Custom Palette
-        if receipt_type.upper() == "DONATION":
+        from xml.sax.saxutils import escape as _xml_escape
+
+        def _esc(val: Any, default: str = "") -> str:
+            text = str(val).strip() if val is not None else ""
+            return _xml_escape(text or default)
+
+        # Custom Palette & Type Configuration (strictly isolated per receipt_type)
+        if rtype == "DONATION":
             primary = HexColor("#7C2D12")       # Warm Maroon/Amber-Rust
             primary_dark = HexColor("#431407")
             accent_bg = HexColor("#FEF3C7")      # Warm Amber Light
-            badge_bg = HexColor("#F59E0B")
-            title_text = "VOLUNTARY CONTRIBUTION / SAHAYOG RECEIPT"
-            sub_title = "Charitable & Community Service Donation"
-        elif receipt_type.upper() == "ADVERTISEMENT":
+            title_text = "VOLUNTARY CONTRIBUTION RECEIPT"
+            sub_title = "Charitable & Community Service Sahayog"
+            sec_header = "DONOR DETAILS"
+            ack_msg = (
+                "Thank you for your generous voluntary contribution. "
+                "Your support strengthens community welfare and charitable initiatives."
+            )
+        elif rtype == "ADVERTISEMENT":
             primary = HexColor("#0F766E")       # Deep Teal
             primary_dark = HexColor("#134E4A")
             accent_bg = HexColor("#F0FDFA")      # Soft Teal Tint
-            badge_bg = HexColor("#0D9488")
-            title_text = "ADVERTISEMENT SUBSCRIPTION RECEIPT"
-            sub_title = "Guest & Promotional Campaign Subscription"
+            title_text = "ADVERTISEMENT RECEIPT"
+            sub_title = "Promotional & Campaign Subscription"
+            sec_header = "ADVERTISER DETAILS"
+            ack_msg = (
+                "Thank you for your advertisement subscription payment with "
+                "Jain Social Groups Int. Federation."
+            )
         else:
             primary = HexColor("#1E3A8A")       # Deep Royal Navy
             primary_dark = HexColor("#172554")
             accent_bg = HexColor("#EFF6FF")      # Cool Blue Light
-            badge_bg = HexColor("#2563EB")
-            title_text = "ANNUAL MEMBERSHIP / GROUP FEE RECEIPT"
+            title_text = "ANNUAL GROUP FEE RECEIPT"
             sub_title = "Central Federation Group Affiliation Fee"
+            sec_header = "GROUP DETAILS"
+            ack_msg = (
+                "Thank you for the timely payment of the Annual Federation Membership Fee. "
+                "This official receipt confirms payment for the specified financial year."
+            )
 
         gray_border = HexColor("#CBD5E1")
         gray_text = HexColor("#475569")
@@ -169,8 +202,8 @@ class PDFReceiptGenerator:
             "TitleStyle",
             parent=styles["Normal"],
             fontName="Helvetica-Bold",
-            fontSize=16,
-            leading=20,
+            fontSize=15,
+            leading=19,
             alignment=TA_CENTER,
             textColor=primary,
         )
@@ -315,7 +348,7 @@ class PDFReceiptGenerator:
             ],
             [
                 Paragraph(sub_title, sub_title_style),
-                Paragraph(f"FY: {financial_year}", label_style),
+                Paragraph(f"FY: {_esc(financial_year)}", label_style),
             ],
         ]
         title_box = Table(title_box_data, colWidths=[content_width * 0.75, content_width * 0.25])
@@ -325,6 +358,7 @@ class PDFReceiptGenerator:
                     ("BACKGROUND", (0, 0), (-1, -1), accent_bg),
                     ("BACKGROUND", (1, 0), (1, 0), green_badge),
                     ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                    ("ALIGN", (1, 1), (1, 1), "CENTER"),
                     ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                     ("BOX", (0, 0), (-1, -1), 1, gray_border),
                     ("TOPPADDING", (0, 0), (-1, -1), 4),
@@ -337,26 +371,21 @@ class PDFReceiptGenerator:
         elements.append(title_box)
         elements.append(Spacer(1, 4 * mm))
 
-        # ── 3. Meta Grid: Receipt No, Date, Payment Mode ────────────────────
-        formatted_date = paid_at.strftime("%d-%b-%Y, %I:%M %p") if paid_at else datetime.now().strftime("%d-%b-%Y")
+        # ── 3. Essential Meta Grid: Receipt No, Date, Transaction ID, Mode ──
+        formatted_date = _format_ist_datetime(paid_at)
+        tx_ref = _esc(transaction_id or order_id, "N/A")
         meta_data = [
             [
                 Paragraph("Receipt Number", label_style),
-                Paragraph(receipt_number, val_bold_style),
+                Paragraph(_esc(receipt_number), val_bold_style),
                 Paragraph("Payment Date", label_style),
                 Paragraph(formatted_date, val_style),
             ],
             [
-                Paragraph("Order ID", label_style),
-                Paragraph(order_id or "N/A", val_style),
+                Paragraph("Transaction ID", label_style),
+                Paragraph(tx_ref, val_style),
                 Paragraph("Payment Mode", label_style),
-                Paragraph(payment_method or "ONLINE / UPI", val_style),
-            ],
-            [
-                Paragraph("Transaction / UTR", label_style),
-                Paragraph(transaction_id or "N/A", val_style),
-                Paragraph("Financial Year", label_style),
-                Paragraph(financial_year, val_style),
+                Paragraph(_esc(payment_method, "ONLINE"), val_style),
             ],
         ]
         col_w = [content_width * 0.20, content_width * 0.30, content_width * 0.20, content_width * 0.30]
@@ -366,8 +395,8 @@ class PDFReceiptGenerator:
                 [
                     ("BOX", (0, 0), (-1, -1), 0.5, gray_border),
                     ("INNERGRID", (0, 0), (-1, -1), 0.5, HexColor("#E2E8F0")),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
                     ("LEFTPADDING", (0, 0), (-1, -1), 6),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 6),
                     ("BACKGROUND", (0, 0), (0, -1), HexColor("#F8FAFC")),
@@ -378,39 +407,69 @@ class PDFReceiptGenerator:
         elements.append(meta_table)
         elements.append(Spacer(1, 4 * mm))
 
-        # ── 4. Entity Details (Payer / Group) ───────────────────────────────
-        if receipt_type.upper() == "DONATION":
-            payer_label = "Contributor / Donor"
-            sec_header = "DONOR DETAILS"
-        else:
-            payer_label = "Authorized Representative"
-            sec_header = "AFFILIATED GROUP DETAILS"
-
-        elements.append(Paragraph(f"<b>{sec_header}</b>", ParagraphStyle("SecH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, textColor=primary)))
+        # ── 4. Entity Details (Strictly Relevant Per Receipt Type) ──────────
+        elements.append(
+            Paragraph(
+                f"<b>{sec_header}</b>",
+                ParagraphStyle("SecH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, textColor=primary),
+            )
+        )
         elements.append(Spacer(1, 1.5 * mm))
 
-        entity_data = [
-            [
-                Paragraph("Group Name", label_style),
-                Paragraph(group_name or "Individual Member / Direct Contributor", val_bold_style),
-                Paragraph(payer_label, label_style),
-                Paragraph(payer_name or "Registered Donor", val_style),
-            ],
-            [
-                Paragraph("Contact Phone", label_style),
-                Paragraph(payer_phone or "N/A", val_style),
-                Paragraph("Purpose / Category", label_style),
-                Paragraph(purpose or ("Annual Group Fee" if receipt_type == "FEE" else "General Contribution"), val_style),
-            ],
-        ]
+        if rtype == "DONATION":
+            entity_data = [
+                [
+                    Paragraph("Donor Name", label_style),
+                    Paragraph(_esc(payer_name, "Valued Contributor"), val_bold_style),
+                    Paragraph("Contact Phone", label_style),
+                    Paragraph(_esc(payer_phone, "N/A"), val_style),
+                ],
+                [
+                    Paragraph("Purpose", label_style),
+                    Paragraph(_esc(purpose, "General Contribution"), val_style),
+                    Paragraph("Group" if group_name else "Category", label_style),
+                    Paragraph(_esc(group_name, "Voluntary Sahayog"), val_style),
+                ],
+            ]
+        elif rtype == "ADVERTISEMENT":
+            entity_data = [
+                [
+                    Paragraph("Advertiser Name", label_style),
+                    Paragraph(_esc(payer_name, "Advertiser"), val_bold_style),
+                    Paragraph("Contact Phone", label_style),
+                    Paragraph(_esc(payer_phone, "N/A"), val_style),
+                ],
+                [
+                    Paragraph("Campaign / Title", label_style),
+                    Paragraph(_esc(purpose, "Advertisement Subscription"), val_style),
+                    Paragraph("Group" if group_name else "Category", label_style),
+                    Paragraph(_esc(group_name, "Advertisement"), val_style),
+                ],
+            ]
+        else:
+            entity_data = [
+                [
+                    Paragraph("Group Name", label_style),
+                    Paragraph(_esc(group_name, "Social Group"), val_bold_style),
+                    Paragraph("Paid By", label_style),
+                    Paragraph(_esc(payer_name, "Authorized Representative"), val_style),
+                ],
+                [
+                    Paragraph("Contact Phone", label_style),
+                    Paragraph(_esc(payer_phone, "N/A"), val_style),
+                    Paragraph("Financial Year", label_style),
+                    Paragraph(_esc(financial_year), val_style),
+                ],
+            ]
+
         entity_table = Table(entity_data, colWidths=col_w)
         entity_table.setStyle(
             TableStyle(
                 [
                     ("BOX", (0, 0), (-1, -1), 0.5, gray_border),
                     ("INNERGRID", (0, 0), (-1, -1), 0.5, HexColor("#E2E8F0")),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
                     ("LEFTPADDING", (0, 0), (-1, -1), 6),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 6),
                     ("BACKGROUND", (0, 0), (0, -1), HexColor("#F8FAFC")),
@@ -421,14 +480,19 @@ class PDFReceiptGenerator:
         elements.append(entity_table)
         elements.append(Spacer(1, 5 * mm))
 
-        # ── 5. Financial Breakdown Table ───────────────────────────────────
-        elements.append(Paragraph("<b>PAYMENT BREAKDOWN</b>", ParagraphStyle("BreakdownH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, textColor=primary)))
+        # ── 5. Payment Breakdown Table ──────────────────────────────────────
+        elements.append(
+            Paragraph(
+                "<b>PAYMENT BREAKDOWN</b>",
+                ParagraphStyle("BreakdownH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, textColor=primary),
+            )
+        )
         elements.append(Spacer(1, 1.5 * mm))
 
         amt_decimal = Decimal(str(amount))
         amt_formatted = f"₹ {amt_decimal:,.2f}"
 
-        if receipt_type.upper() == "FEE":
+        if rtype == "FEE":
             rate_val = rate_per_member or 100.0
             members_val = member_count or (int(amt_decimal / Decimal(str(rate_val))) if rate_val else 0)
             items_table_data = [
@@ -439,7 +503,11 @@ class PDFReceiptGenerator:
                     Paragraph("Amount (INR)", table_header_style),
                 ],
                 [
-                    Paragraph(f"Annual Central Federation Affiliation Fee (FY {financial_year})<br/><font size=7 color='#64748B'>{group_name or 'Social Group'}</font>", table_cell_style),
+                    Paragraph(
+                        f"Annual Central Federation Fee (FY {_esc(financial_year)})<br/>"
+                        f"<font size=7.5 color='#64748B'>{_esc(group_name, 'Social Group')}</font>",
+                        table_cell_style,
+                    ),
                     Paragraph(f"₹ {rate_val:,.2f}", table_cell_right),
                     Paragraph(str(members_val), table_cell_right),
                     Paragraph(amt_formatted, table_cell_right_bold),
@@ -452,25 +520,38 @@ class PDFReceiptGenerator:
                 ],
             ]
             item_cols = [content_width * 0.45, content_width * 0.18, content_width * 0.15, content_width * 0.22]
-        else:
+        elif rtype == "ADVERTISEMENT":
             items_table_data = [
                 [
-                    Paragraph("Description / Purpose", table_header_style),
-                    Paragraph("Contributor Reference", table_header_style),
+                    Paragraph("Description", table_header_style),
                     Paragraph("Amount (INR)", table_header_style),
                 ],
                 [
-                    Paragraph(f"Voluntary Contribution — {purpose or 'General Community Fund'}<br/><font size=7 color='#64748B'>Donor: {payer_name or 'Well Wisher'}</font>", table_cell_style),
-                    Paragraph(payer_phone or (group_name or "Individual"), table_cell_style),
+                    Paragraph(_esc(purpose, "Advertisement Subscription"), table_cell_style),
                     Paragraph(amt_formatted, table_cell_right_bold),
                 ],
                 [
                     Paragraph("<b>TOTAL RECEIVED AMOUNT</b>", table_cell_bold),
-                    "",
                     Paragraph(f"<b>{amt_formatted}</b>", table_cell_right_bold),
                 ],
             ]
-            item_cols = [content_width * 0.55, content_width * 0.23, content_width * 0.22]
+            item_cols = [content_width * 0.75, content_width * 0.25]
+        else:
+            items_table_data = [
+                [
+                    Paragraph("Description / Purpose", table_header_style),
+                    Paragraph("Amount (INR)", table_header_style),
+                ],
+                [
+                    Paragraph(f"Voluntary Contribution — {_esc(purpose, 'General Contribution')}", table_cell_style),
+                    Paragraph(amt_formatted, table_cell_right_bold),
+                ],
+                [
+                    Paragraph("<b>TOTAL RECEIVED AMOUNT</b>", table_cell_bold),
+                    Paragraph(f"<b>{amt_formatted}</b>", table_cell_right_bold),
+                ],
+            ]
+            item_cols = [content_width * 0.75, content_width * 0.25]
 
         items_table = Table(items_table_data, colWidths=item_cols)
         items_table.setStyle(
@@ -479,8 +560,8 @@ class PDFReceiptGenerator:
                     ("BACKGROUND", (0, 0), (-1, 0), primary),
                     ("BOX", (0, 0), (-1, -1), 0.5, gray_border),
                     ("INNERGRID", (0, 0), (-1, -1), 0.5, HexColor("#E2E8F0")),
-                    ("TOPPADDING", (0, 0), (-1, -1), 5),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
                     ("LEFTPADDING", (0, 0), (-1, -1), 6),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 6),
                     ("BACKGROUND", (0, -1), (-1, -1), HexColor("#F1F5F9")),
@@ -505,8 +586,8 @@ class PDFReceiptGenerator:
                 [
                     ("BACKGROUND", (0, 0), (-1, -1), accent_bg),
                     ("BOX", (0, 0), (-1, -1), 0.5, gray_border),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
                     ("LEFTPADDING", (0, 0), (-1, -1), 6),
                     ("RIGHTPADDING", (0, 0), (-1, -1), 6),
                 ]
@@ -516,20 +597,12 @@ class PDFReceiptGenerator:
         elements.append(Spacer(1, 6 * mm))
 
         # ── 7. Acknowledgement & Digital Stamp ──────────────────────────────
-        if receipt_type.upper() == "DONATION":
-            ack_msg = (
-                "We sincerely appreciate and thank you for your generous contribution. "
-                "Your valuable support assists in carrying out impactful community welfare and religious initiatives."
-            )
-        else:
-            ack_msg = (
-                "Thank you for timely payment of the Annual Federation Membership Fee. "
-                "This official receipt confirms that the social group is in active standing for the specified financial year."
-            )
-
         footer_box_data = [
             [
-                Paragraph(f"<b>Note:</b><br/>{ack_msg}", ParagraphStyle("NoteP", parent=styles["Normal"], fontName="Helvetica", fontSize=8, leading=11, textColor=gray_text)),
+                Paragraph(
+                    f"<b>Note:</b><br/>{ack_msg}",
+                    ParagraphStyle("NoteP", parent=styles["Normal"], fontName="Helvetica", fontSize=8, leading=11, textColor=gray_text),
+                ),
                 Paragraph(
                     "<b>JAIN SOCIAL GROUPS INT. FEDERATION</b><br/>"
                     "<font size=7 color='#15803D'>[ DIGITALLY VERIFIED RECEIPT ]</font><br/>"
@@ -560,7 +633,7 @@ class PDFReceiptGenerator:
         elements.append(
             Paragraph(
                 "This is an electronically generated receipt and does not require a physical signature. "
-                "Generated on: " + datetime.now().strftime("%d-%b-%Y %I:%M:%S %p"),
+                "Generated on: " + _format_ist_datetime(None),
                 ParagraphStyle("Fineprint", parent=styles["Normal"], fontName="Helvetica-Oblique", fontSize=7, leading=9, alignment=TA_CENTER, textColor=HexColor("#94A3B8")),
             )
         )

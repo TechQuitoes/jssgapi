@@ -2118,9 +2118,26 @@ async def record_ad_manual_payment(
         paid_at=now_dt,
         provider_metadata=json.dumps(meta),
         workflow=workflow_val,
+        created_by=current_user.id,
     )
     db.add(payment)
     await db.flush()
+
+    receipt_no = txn_ref
+    try:
+        from app.services.receipt_service import ReceiptService
+
+        purpose_prefix = "Guest Advertisement" if is_guest_ad else "Advertisement"
+        receipt = await ReceiptService(db).get_or_create_receipt(
+            payment,
+            donor_name=ad.person_name,
+            donor_phone=ad.mobile_number,
+            purpose=f"{purpose_prefix}: {ad.title}",
+        )
+        if receipt and receipt.receipt_number:
+            receipt_no = receipt.receipt_number
+    except Exception as exc:
+        logger.warning("Failed to generate manual ad receipt: %s", exc)
 
     ad.payment_id = payment.id
     ad.payment_status = "PAID"
@@ -2146,7 +2163,7 @@ async def record_ad_manual_payment(
             group_id=getattr(ad, "group_id", None),
             donor_name=ad.person_name if is_guest_ad else None,
             purpose=f"Guest Ad: {ad.title}" if is_guest_ad else ad.title,
-            receipt_no=txn_ref,
+            receipt_no=receipt_no,
             transaction_id=txn_ref,
             order_id=str(payment.id),
             recipient_id=ad.advertiser_id

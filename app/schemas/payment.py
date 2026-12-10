@@ -190,3 +190,53 @@ class ContributionManualRequest(BaseModel):
     notes: str | None = Field(default=None, description="Additional remarks")
     paid_at: datetime | None = Field(default=None, description="Date & time when payment was received")
 
+
+class AnnualFeeHistoryItem(BaseModel):
+    """Single Annual Group Fee payment record (strictly separate from contributions/ads)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    order_id: str
+    transaction_id: str | None = None
+    receipt_no: str | None = None
+    receipt_url: str | None = None
+    group_id: UUID | None = None
+    group_name: str | None = None
+    financial_year: str
+    member_count: int | None = None
+    rate_per_member: float | None = None
+    amount: Decimal
+    currency: str = "INR"
+    status: str
+    paid_by_user_id: UUID | None = None
+    paid_by_name: str | None = None
+    payment_method: str | None = None
+    paid_at: datetime | None = None
+    created_at: datetime
+
+
+class AdvertisementHistoryItem(BaseModel):
+    """Single Advertisement payment record (strictly separate from fees/contributions)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    advertisement_id: UUID | None = None
+    title: str | None = None
+    advertiser_type: str | None = None
+    advertiser_name: str | None = None
+    advertiser_phone: str | None = None
+    group_id: UUID | None = None
+    group_name: str | None = None
+    order_id: str
+    transaction_id: str | None = None
+    receipt_no: str | None = None
+    receipt_url: str | None = None
+    amount: Decimal
+    currency: str = "INR"
+    status: str
+    payment_method: str | None = None
+    paid_at: datetime | None = None
+    created_at: datetime
+

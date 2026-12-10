@@ -27,6 +27,8 @@ class GroupPaymentTransactionOut(BaseModel):
     razorpay_payment_id: str | None = None
     razorpay_payment_link_id: str | None = None
     provider_transaction_id: str | None = None
+    receipt_no: str | None = None
+    receipt_url: str | None = None
     paid_at: datetime | None = None
     created_at: datetime
 

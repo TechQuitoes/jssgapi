@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +22,7 @@ from app.models.group_payment_obligation import GroupPaymentObligation
 from app.models.member import Member
 from app.models.payment import Payment, PaymentTransaction
 from app.models.receipt import Receipt
+from app.models.user import User
 from app.repositories.receipt_repository import ReceiptRepository
 from app.services.media_storage import get_storage
 from app.services.pdf_receipt_generator import PDFReceiptGenerator
@@ -29,6 +31,11 @@ from app.utils.helpers import financial_year_for
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
+try:
+    _IST = ZoneInfo("Asia/Kolkata")
+except Exception:
+    _IST = timezone(timedelta(hours=5, minutes=30))
+
 
 def _format_short_fy(full_fy: str) -> str:
     """Turn '2026-2027' into '26-27'."""
@@ -36,6 +43,14 @@ def _format_short_fy(full_fy: str) -> str:
     if len(parts) == 2 and len(parts[0]) == 4 and len(parts[1]) == 4:
         return f"{parts[0][2:]}-{parts[1][2:]}"
     return full_fy
+
+
+def _format_receipt_date(dt: datetime | None = None) -> str:
+    """Format date as ddmmyyyy in IST for receipt numbers."""
+    target = dt or datetime.now(timezone.utc)
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    return target.astimezone(_IST).strftime("%d%m%Y")
 
 
 class ReceiptService:
@@ -67,7 +82,7 @@ class ReceiptService:
         if existing is not None:
             return existing
 
-        # 1. Determine Receipt Type and Series
+        # 1. Determine Receipt Type, Counter Series, and Number Prefix
         is_donation = payment.workflow == PaymentWorkflow.MEMBER_CONTRIBUTION.value
         is_advertisement = payment.workflow in (
             PaymentWorkflow.GUEST_ADVERTISEMENT.value,
@@ -76,12 +91,15 @@ class ReceiptService:
         if is_donation:
             receipt_type = "DONATION"
             series = "DON"
+            num_prefix = "don"
         elif is_advertisement:
             receipt_type = "ADVERTISEMENT"
             series = "ADV"
+            num_prefix = "adv"
         else:
             receipt_type = "FEE"
-            series = "FEE"
+            series = "ANNUAL"
+            num_prefix = "annual"
 
         # 2. Determine Financial Year
         fy = None
@@ -95,12 +113,12 @@ class ReceiptService:
         if not fy:
             fy = financial_year_for(payment.paid_at) if payment.paid_at else financial_year_for()
 
-        # 3. Allocate Next Sequential Number
+        # 3. Allocate Next Sequential Number: JSSG_{don|annual|adv}_{ddmmyyyy}_{seq:04d}
         next_num = await self.receipts.allocate_next_number(series=series, financial_year=fy)
-        short_fy = _format_short_fy(fy)
-        receipt_number = f"JSSG/{series}/{short_fy}/{next_num:04d}"
+        date_str = _format_receipt_date(payment.paid_at or getattr(payment, "created_at", None))
+        receipt_number = f"JSSG_{num_prefix}_{date_str}_{next_num:04d}"
 
-        # 4. Extract Entity Details (Group, Member, Donor)
+        # 4. Extract Entity Details (Group, Member, Donor, Payer User)
         group_name: str | None = None
         if payment.group_id:
             grp_res = await self.session.execute(
@@ -142,6 +160,19 @@ class ReceiptService:
             payer_name = meta.get("donor_name") or meta.get("person_name")
         if not payer_phone and (meta.get("donor_phone") or meta.get("mobile_number")):
             payer_phone = meta.get("donor_phone") or meta.get("mobile_number")
+
+        # Fallback to created_by User if payer_name/phone still missing
+        if (not payer_name or not payer_phone) and getattr(payment, "created_by", None):
+            u_res = await self.session.execute(
+                select(User).where(User.id == payment.created_by).limit(1)
+            )
+            payer_user = u_res.scalar_one_or_none()
+            if payer_user:
+                if not payer_name and payer_user.full_name:
+                    payer_name = payer_user.full_name
+                if not payer_phone and payer_user.phone_number:
+                    payer_phone = payer_user.phone_number
+
         if not purpose and (meta.get("purpose") or meta.get("title")):
             purpose = meta.get("purpose") or (
                 f"Advertisement: {meta.get('title')}" if meta.get("title") else None
@@ -176,12 +207,12 @@ class ReceiptService:
                     )
 
         if not payment_method:
-            payment_method = "ONLINE (Razorpay)" if payment.provider == "razorpay" else payment.provider
+            payment_method = "ONLINE (Razorpay)" if payment.provider and payment.provider.lower() == "razorpay" else payment.provider
 
         # 6. Extract Member Count and Rate for Group Fee
         member_count: int | None = None
         rate_per_member: float | None = None
-        if not is_donation and payment.obligation_id:
+        if receipt_type == "FEE" and payment.obligation_id:
             obl_res = await self.session.execute(
                 select(GroupPaymentObligation).where(
                     GroupPaymentObligation.id == payment.obligation_id
@@ -248,6 +279,7 @@ class ReceiptService:
             paid_at=payment.paid_at or payment.created_at,
             storage_key=storage_key,
             download_url=download_url,
+            created_by=getattr(payment, "created_by", None),
         )
 
         # Update metadata on payment with receipt number and URL
@@ -277,6 +309,24 @@ class ReceiptService:
             except Exception:
                 logger.info("Receipt not found in storage, regenerating on the fly: %s", receipt.storage_key)
 
+        member_count: int | None = None
+        rate_per_member: float | None = None
+        if receipt.receipt_type == "FEE":
+            pay_res = await self.session.execute(
+                select(Payment.obligation_id).where(Payment.id == receipt.payment_id)
+            )
+            obligation_id = pay_res.scalar_one_or_none()
+            if obligation_id:
+                obl_res = await self.session.execute(
+                    select(GroupPaymentObligation).where(
+                        GroupPaymentObligation.id == obligation_id
+                    )
+                )
+                obl = obl_res.scalar_one_or_none()
+                if obl:
+                    member_count = obl.member_count_snapshot
+                    rate_per_member = float(obl.rate_per_member)
+
         # Regenerate on the fly if missing from storage
         pdf_bytes = PDFReceiptGenerator.generate_receipt_pdf(
             receipt_type=receipt.receipt_type,
@@ -292,5 +342,7 @@ class ReceiptService:
             payment_method=receipt.payment_method,
             order_id=receipt.order_id,
             transaction_id=receipt.transaction_id,
+            member_count=member_count,
+            rate_per_member=rate_per_member,
         )
         return pdf_bytes, filename

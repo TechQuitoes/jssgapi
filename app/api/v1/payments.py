@@ -9,8 +9,9 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
+from app.core.constants import RoleName
 from app.core.exceptions import BadRequestException, NotFoundException
-from app.core.permissions import Permission
+from app.core.permissions import Permission, require_role
 from app.core.responses import created, ok, paginated
 from app.dependencies import CurrentUser, DBSession, OptionalUser, require_permission
 from app.models.member import Member
@@ -50,6 +51,15 @@ router = APIRouter(prefix="/payments", tags=["Payments"])
 
 READ = Depends(require_permission(Permission.PAYMENT_READ))
 MANAGE = Depends(require_permission(Permission.PAYMENT_MANAGE))
+_check_super_admin = require_role(RoleName.SUPER_ADMIN)
+
+
+def _require_super_admin(current_user: CurrentUser):
+    _check_super_admin(current_user)
+    return current_user
+
+
+SUPER_ADMIN = Depends(_require_super_admin)
 
 
 @router.get("/summary", dependencies=[READ])
@@ -143,6 +153,7 @@ async def create_group_checkout_order(
     group_id: UUID,
     db: DBSession,
     request: Request,
+    current_user: CurrentUser,
     body: GroupCheckoutOrderCreateRequest | None = None,
     billing_period: str | None = Query(default=None),
     amount: float | None = Query(default=None),
@@ -157,6 +168,7 @@ async def create_group_checkout_order(
         amount=chosen_amount,
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
+        user_id=current_user.id if current_user else None,
     )
     return created("Group checkout order created successfully", order_res.model_dump())
 
@@ -188,6 +200,7 @@ async def create_group_payment_link(
     group_id: UUID,
     db: DBSession,
     request: Request,
+    current_user: CurrentUser,
     billing_period: str | None = Query(default=None),
 ):
     """WORKFLOW B: Generate mobile-friendly Razorpay Payment Link for Group Admin."""
@@ -197,6 +210,7 @@ async def create_group_payment_link(
         billing_period=billing_period,
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
+        user_id=current_user.id if current_user else None,
     )
     return created("Group payment link created successfully", link_res.model_dump())
 
@@ -433,6 +447,145 @@ async def record_manual_contribution(
     return created("Contribution recorded successfully", result)
 
 
+# ── Separated Mobile App ("My Receipts") & Admin Panel ("All Groups") APIs ──
+
+
+@router.get("/contributions/my")
+async def list_my_contributions(
+    current_user: CurrentUser,
+    db: DBSession,
+    search: str | None = Query(default=None, max_length=200),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
+    """Mobile App (GPay/PhonePe style): only the logged-in user's own contribution receipts."""
+    service = PaymentService(db)
+    items, pagination = await service.list_contributions(
+        user=current_user,
+        search=search,
+        my_only=True,
+        page=page,
+        page_size=page_size,
+    )
+    return paginated("My contributions fetched successfully", items, pagination)
+
+
+@router.get("/annual/my", dependencies=[READ])
+async def list_my_annual_fees(
+    current_user: CurrentUser,
+    db: DBSession,
+    billing_period: str | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=200),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
+    """Mobile App (GPay/PhonePe style): only the logged-in Group/Super Admin's own group annual fee receipts."""
+    service = PaymentService(db)
+    items, pagination = await service.list_annual_fee_payments(
+        user=current_user,
+        my_only=True,
+        billing_period=billing_period,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    return paginated("My annual fee receipts fetched successfully", items, pagination)
+
+
+@router.get("/advertisements/my")
+async def list_my_advertisement_payments(
+    current_user: CurrentUser,
+    db: DBSession,
+    search: str | None = Query(default=None, max_length=200),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
+    """Mobile App (GPay/PhonePe style): only the logged-in user's own advertisement receipts."""
+    service = PaymentService(db)
+    items, pagination = await service.list_advertisement_payments(
+        user=current_user,
+        my_only=True,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+    return paginated("My advertisement receipts fetched successfully", items, pagination)
+
+
+@router.get("/admin/annual", dependencies=[SUPER_ADMIN])
+async def list_admin_annual_fees(
+    current_user: CurrentUser,
+    db: DBSession,
+    group_id: UUID | None = Query(default=None),
+    billing_period: str | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=200),
+    status: str | None = Query(default=None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
+    """Admin Panel (Super Admin): all groups' Annual Fee transactions & receipts."""
+    service = PaymentService(db)
+    items, pagination = await service.list_annual_fee_payments(
+        user=current_user,
+        my_only=False,
+        group_id=group_id,
+        billing_period=billing_period,
+        search=search,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+    return paginated("All annual fee transactions fetched successfully", items, pagination)
+
+
+@router.get("/admin/contributions", dependencies=[SUPER_ADMIN])
+async def list_admin_contributions(
+    current_user: CurrentUser,
+    db: DBSession,
+    group_id: UUID | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=200),
+    status: str | None = Query(default=None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
+    """Admin Panel (Super Admin): all Voluntary Contribution transactions & receipts."""
+    service = PaymentService(db)
+    items, pagination = await service.list_contributions(
+        user=current_user,
+        group_id=group_id,
+        search=search,
+        status=status,
+        my_only=False,
+        page=page,
+        page_size=page_size,
+    )
+    return paginated("All contribution transactions fetched successfully", items, pagination)
+
+
+@router.get("/admin/advertisements", dependencies=[SUPER_ADMIN])
+async def list_admin_advertisement_payments(
+    current_user: CurrentUser,
+    db: DBSession,
+    group_id: UUID | None = Query(default=None),
+    search: str | None = Query(default=None, max_length=200),
+    status: str | None = Query(default=None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+):
+    """Admin Panel (Super Admin): all Advertisement transactions & receipts."""
+    service = PaymentService(db)
+    items, pagination = await service.list_advertisement_payments(
+        user=current_user,
+        my_only=False,
+        group_id=group_id,
+        search=search,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+    return paginated("All advertisement transactions fetched successfully", items, pagination)
+
+
 @router.post("")
 async def create_payment(body: PaymentCreate, current_user: CurrentUser, db: DBSession):
     """Create a Razorpay order and return the details needed by Flutter Checkout."""
@@ -442,6 +595,7 @@ async def create_payment(body: PaymentCreate, current_user: CurrentUser, db: DBS
         fee_id=body.fee_id,
         amount=body.amount,
         currency=body.currency,
+        user_id=current_user.id if current_user else None,
     )
     return created(
         "Payment order created successfully",
@@ -635,6 +789,7 @@ async def download_payment_receipt_pdf(
         headers={
             "Content-Disposition": f'{disposition}; filename="{filename}"',
             "Content-Type": "application/pdf",
+            "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, max-age=3600",
         },
     )
@@ -647,14 +802,16 @@ async def download_receipt_by_number(
     inline: bool = Query(default=False),
     current_user: OptionalUser = None,
 ):
-    """Download receipt PDF directly using receipt number (e.g. JSSG-FEE-26-27-0001 or JSSG/DON/26-27/0001)."""
-    # Normalize hyphens back to slashes if sent as URL path slug
-    clean_number = receipt_number.replace("-", "/") if "/" not in receipt_number and receipt_number.count("-") >= 3 else receipt_number
+    """Download receipt PDF directly using receipt number (e.g. JSSG_don_10122026_0001 or JSSG_annual_10122026_0001)."""
+    clean_number = (
+        receipt_number.replace("-", "/")
+        if "/" not in receipt_number and "_" not in receipt_number and receipt_number.count("-") >= 3
+        else receipt_number
+    )
 
     service = PaymentService(db)
     receipt = await service.receipt_service.get_by_receipt_number(clean_number)
     if receipt is None:
-        # Try finding with original receipt_number
         receipt = await service.receipt_service.get_by_receipt_number(receipt_number)
     if receipt is None:
         raise NotFoundException("Receipt", receipt_number)
@@ -667,6 +824,7 @@ async def download_receipt_by_number(
         headers={
             "Content-Disposition": f'{disposition}; filename="{filename}"',
             "Content-Type": "application/pdf",
+            "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, max-age=3600",
         },
     )

@@ -1007,6 +1007,7 @@ class AdvertisementService:
             paid_at=None,
             provider_metadata=json.dumps(meta),
             workflow=workflow,
+            created_by=user_id,
         )
         self.session.add(payment)
         return rzp_order, payment

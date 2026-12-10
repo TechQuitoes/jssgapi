@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -279,7 +279,25 @@ class PaymentService:
             obligation_out.due_date = "2027-03-31"
 
         tx_list = await self.transactions.list_for_obligation(obligation.id)
-        tx_outs = [GroupPaymentTransactionOut.model_validate(t) for t in tx_list]
+        tx_payment_ids = list({t.payment_id for t in tx_list if t.payment_id})
+        rc_map: dict[uuid.UUID, Receipt] = {}
+        if tx_payment_ids:
+            rc_res = await self.session.execute(
+                select(Receipt).where(Receipt.payment_id.in_(tx_payment_ids))
+            )
+            for r in rc_res.scalars().all():
+                rc_map[r.payment_id] = r
+
+        tx_outs = []
+        for t in tx_list:
+            out = GroupPaymentTransactionOut.model_validate(t)
+            rc = rc_map.get(t.payment_id)
+            if rc:
+                out.receipt_no = rc.receipt_number
+                out.receipt_url = rc.download_url
+            elif t.status == PaymentStatus.SUCCESS.value and t.payment_id:
+                out.receipt_url = f"{settings.public_base_url.rstrip('/')}/api/v1/payments/{t.payment_id}/receipt/download"
+            tx_outs.append(out)
 
         return GroupPaymentDetailOut(obligation=obligation_out, transactions=tx_outs)
 
@@ -292,6 +310,7 @@ class PaymentService:
         amount: Decimal | float | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> GroupPaymentOrderCreateResponse:
         """Create a Razorpay order for Super Admin checkout for full or custom amount."""
         period = billing_period or financial_year_for()
@@ -341,6 +360,7 @@ class PaymentService:
             workflow=PaymentWorkflow.SUPER_ADMIN_CHECKOUT.value,
             provider_metadata=json.dumps(razorpay_order),
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            created_by=user_id,
         )
 
         await self.transactions.create_for_payment(
@@ -509,6 +529,7 @@ class PaymentService:
         billing_period: str | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> GroupPaymentLinkResponse:
         """Generate a Razorpay Payment Link for the group's current outstanding balance."""
         period = billing_period or financial_year_for()
@@ -578,6 +599,7 @@ class PaymentService:
             workflow=PaymentWorkflow.GROUP_ADMIN_PAYMENT_LINK.value,
             provider_metadata=json.dumps(link_response),
             expires_at=datetime.now(UTC) + timedelta(days=7),
+            created_by=user_id,
         )
 
         await self.transactions.create_for_payment(
@@ -954,6 +976,10 @@ class PaymentService:
                         paid_at=datetime.now(UTC),
                         raw_response=json.dumps(payload),
                     )
+                    try:
+                        await self.receipt_service.get_or_create_receipt(payment)
+                    except Exception as exc:
+                        logger.warning("Failed to generate payment link receipt: %s", exc)
 
         if obligation is not None:
             await self._recalculate_obligation_ledger(obligation)
@@ -1244,6 +1270,7 @@ class PaymentService:
         currency: str = "INR",
         ip_address: str | None = None,
         user_agent: str | None = None,
+        user_id: uuid.UUID | None = None,
     ) -> Payment:
         if member_id is not None:
             res = await self.session.execute(select(Member).where(Member.id == member_id))
@@ -1277,6 +1304,7 @@ class PaymentService:
             provider="razorpay",
             provider_metadata=json.dumps(razorpay_order),
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            created_by=user_id,
         )
         await self.transactions.create_for_payment(
             payment, transaction_type="ORDER_CREATED", status="PENDING"
@@ -1523,6 +1551,7 @@ class PaymentService:
             workflow=PaymentWorkflow.GROUP_ADMIN_PAYMENT_LINK.value,
             provider_metadata=json.dumps(razorpay_order),
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            created_by=user.id,
         )
 
         await self.transactions.create_for_payment(
@@ -1768,12 +1797,22 @@ class PaymentService:
         """
         from app.schemas.group_fee import GroupPaymentHistoryItem
 
-        # Fetch all successful payments for this group
+        # Fetch only Annual Group Fee successful payments for this group
+        # (strictly exclude MEMBER_CONTRIBUTION and ADVERTISEMENT workflows)
         stmt = (
             select(Payment)
             .where(
                 Payment.group_id == group_id,
                 Payment.status == PaymentStatus.SUCCESS.value,
+                or_(
+                    Payment.obligation_id.isnot(None),
+                    Payment.workflow.in_(
+                        [
+                            PaymentWorkflow.SUPER_ADMIN_CHECKOUT.value,
+                            PaymentWorkflow.GROUP_ADMIN_PAYMENT_LINK.value,
+                        ]
+                    ),
+                ),
             )
             .order_by(Payment.paid_at.desc())
             .limit(limit)
@@ -2116,6 +2155,7 @@ class PaymentService:
             workflow=PaymentWorkflow.MEMBER_CONTRIBUTION.value,
             provider_metadata=json.dumps(metadata),
             expires_at=datetime.now(UTC) + timedelta(minutes=30),
+            created_by=user.id,
         )
 
         await self.transactions.create_for_payment(
@@ -2373,6 +2413,34 @@ class PaymentService:
         )
         return response.model_dump(mode="json")
 
+    async def _resolve_member_id_for_user(self, user: Any) -> uuid.UUID | None:
+        """Look up the Member.id associated with a User (by user_id, then contact_phone)."""
+        user_id = getattr(user, "id", None)
+        member_id: uuid.UUID | None = None
+        if user_id is not None:
+            member_stmt = (
+                select(Member.id)
+                .where(Member.user_id == user_id, Member.is_deleted.is_(False))
+                .limit(1)
+            )
+            member_id = (await self.session.execute(member_stmt)).scalar_one_or_none()
+
+        if member_id is None and user and getattr(user, "phone_number", None):
+            user_phone = str(user.phone_number).strip()
+            digits = "".join(filter(str.isdigit, user_phone))
+            phone_candidates = {user_phone, digits}
+            if len(digits) >= 10:
+                last10 = digits[-10:]
+                phone_candidates.update({last10, f"+91{last10}", f"0{last10}"})
+            phone_candidates.discard("")
+            member_stmt = (
+                select(Member.id)
+                .where(Member.contact_phone.in_(phone_candidates), Member.is_deleted.is_(False))
+                .limit(1)
+            )
+            member_id = (await self.session.execute(member_stmt)).scalar_one_or_none()
+        return member_id
+
     async def list_contributions(
         self,
         *,
@@ -2381,10 +2449,15 @@ class PaymentService:
         search: str | None = None,
         location: str | None = None,
         status: str | None = None,
+        my_only: bool = False,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """List past voluntary contributions (with optional search and filters)."""
+        """List past voluntary contributions (strictly MEMBER_CONTRIBUTION workflow).
+
+        When ``my_only=True``, returns ONLY the authenticated user's own
+        contributions (GPay/PhonePe style) regardless of role.
+        """
         from app.core.constants import RoleName, resolve_role_name
         from app.models.group import SocialGroup
         from app.repositories.payment_repository import PaymentRepository
@@ -2399,7 +2472,30 @@ class PaymentService:
             Payment.status == target_status,
         )
 
-        if role == RoleName.SUPER_ADMIN:
+        if my_only:
+            user_id = getattr(user, "id", None)
+            member_id = await self._resolve_member_id_for_user(user)
+            personal_conds = []
+            if member_id is not None:
+                personal_conds.append(Payment.member_id == member_id)
+            if user_id is not None:
+                personal_conds.append(
+                    Payment.provider_metadata.contains(f'"donor_user_id": "{user_id}"')
+                )
+                personal_conds.append(
+                    and_(
+                        Payment.created_by == user_id,
+                        or_(
+                            Payment.provider_metadata.is_(None),
+                            ~Payment.provider_metadata.contains('"is_manual": true'),
+                        ),
+                    )
+                )
+            if personal_conds:
+                stmt = stmt.where(or_(*personal_conds))
+            else:
+                stmt = stmt.where(Payment.id.is_(None))
+        elif role == RoleName.SUPER_ADMIN:
             if group_id:
                 stmt = stmt.where(Payment.group_id == group_id)
         elif role == RoleName.GROUP_ADMIN:
@@ -2412,38 +2508,26 @@ class PaymentService:
             stmt = stmt.where(Payment.id.is_(None))
         else:
             # MEMBER: filter to payments linked to their member id, user id, or group
-            member_id: uuid.UUID | None = None
             user_id = getattr(user, "id", None)
-            if user_id is not None:
-                member_stmt = select(Member.id).where(Member.user_id == user_id, Member.is_deleted.is_(False)).limit(1)
-                member_res = await self.session.execute(member_stmt)
-                member_id = member_res.scalar_one_or_none()
-
-            if member_id is None and user and getattr(user, "phone_number", None):
-                user_phone = str(user.phone_number).strip()
-                digits = "".join(filter(str.isdigit, user_phone))
-                phone_candidates = {user_phone, digits}
-                if len(digits) >= 10:
-                    last10 = digits[-10:]
-                    phone_candidates.update({last10, f"+91{last10}", f"0{last10}"})
-                phone_candidates.discard("")
-                member_stmt = select(Member.id).where(
-                    Member.contact_phone.in_(phone_candidates), Member.is_deleted.is_(False)
-                ).limit(1)
-                member_res = await self.session.execute(member_stmt)
-                member_id = member_res.scalar_one_or_none()
+            member_id = await self._resolve_member_id_for_user(user)
 
             if member_id is not None and user_id is not None:
                 stmt = stmt.where(
                     or_(
                         Payment.member_id == member_id,
                         Payment.provider_metadata.contains(f'"donor_user_id": "{user_id}"'),
+                        Payment.created_by == user_id,
                     )
                 )
             elif member_id is not None:
                 stmt = stmt.where(Payment.member_id == member_id)
             elif user_id is not None:
-                stmt = stmt.where(Payment.provider_metadata.contains(f'"donor_user_id": "{user_id}"'))
+                stmt = stmt.where(
+                    or_(
+                        Payment.provider_metadata.contains(f'"donor_user_id": "{user_id}"'),
+                        Payment.created_by == user_id,
+                    )
+                )
             elif getattr(user, "group_id", None):
                 stmt = stmt.where(Payment.group_id == user.group_id)
             else:
@@ -2669,6 +2753,7 @@ class PaymentService:
             paid_at=pay_time,
             provider_metadata=json.dumps(meta),
             workflow=PaymentWorkflow.MEMBER_CONTRIBUTION.value,
+            created_by=getattr(current_user, "id", None),
         )
 
         receipt = None
@@ -2736,4 +2821,373 @@ class PaymentService:
             "paid_at": pay_time.isoformat(),
             "created_at": payment.created_at.isoformat() if hasattr(payment, "created_at") else pay_time.isoformat(),
         }
+
+    @staticmethod
+    def _annual_fee_condition():
+        return or_(
+            Payment.obligation_id.isnot(None),
+            Payment.workflow.in_(
+                [
+                    PaymentWorkflow.SUPER_ADMIN_CHECKOUT.value,
+                    PaymentWorkflow.GROUP_ADMIN_PAYMENT_LINK.value,
+                ]
+            ),
+        )
+
+    async def list_annual_fee_payments(
+        self,
+        *,
+        user: Any,
+        my_only: bool = False,
+        group_id: uuid.UUID | None = None,
+        billing_period: str | None = None,
+        search: str | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """List Annual Group Fee payments (strictly isolated from contributions & ads).
+
+        - ``my_only=True`` (Mobile App):
+          GROUP_ADMIN sees only their group's annual fee payments; SUPER_ADMIN
+          sees only payments they initiated or for their own assigned group.
+        - ``my_only=False`` (Admin Panel):
+          SUPER_ADMIN sees all groups' annual fee transactions.
+        """
+        from app.core.constants import RoleName, resolve_role_name
+        from app.repositories.search_utils import ilike_contains, like_patterns
+        from app.schemas.payment import AnnualFeeHistoryItem
+
+        role = resolve_role_name(user.role.name) if user and user.role else RoleName.MEMBER
+        target_status = status or PaymentStatus.SUCCESS.value
+
+        stmt = select(Payment).where(
+            self._annual_fee_condition(),
+            Payment.status == target_status,
+        )
+
+        if my_only:
+            if role not in (RoleName.SUPER_ADMIN, RoleName.GROUP_ADMIN):
+                raise ForbiddenException("Only Group Admins or Super Admins can view annual fee receipts")
+
+            user_id = getattr(user, "id", None)
+            user_group_id = getattr(user, "group_id", None)
+            if role == RoleName.SUPER_ADMIN:
+                conds = []
+                if user_id is not None:
+                    conds.append(Payment.created_by == user_id)
+                if user_group_id is not None:
+                    conds.append(Payment.group_id == user_group_id)
+                stmt = stmt.where(or_(*conds)) if conds else stmt.where(Payment.id.is_(None))
+            else:
+                if user_group_id is not None:
+                    stmt = stmt.where(Payment.group_id == user_group_id)
+                elif user_id is not None:
+                    stmt = stmt.where(Payment.created_by == user_id)
+                else:
+                    stmt = stmt.where(Payment.id.is_(None))
+        else:
+            if role != RoleName.SUPER_ADMIN:
+                raise ForbiddenException("Requires SUPER_ADMIN role")
+            if group_id:
+                stmt = stmt.where(Payment.group_id == group_id)
+
+        if billing_period:
+            stmt = stmt.where(
+                Payment.obligation_id.in_(
+                    select(GroupPaymentObligation.id).where(
+                        GroupPaymentObligation.billing_period == billing_period
+                    )
+                )
+            )
+
+        if search and search.strip():
+            _, _, contains, _ = like_patterns(search.strip())
+            stmt = stmt.where(
+                or_(
+                    ilike_contains(Payment.order_id, contains),
+                    ilike_contains(Payment.provider_reference, contains),
+                    Payment.group_id.in_(
+                        select(SocialGroup.id).where(
+                            SocialGroup.is_deleted.is_(False),
+                            or_(
+                                ilike_contains(SocialGroup.name, contains),
+                                ilike_contains(SocialGroup.group_id, contains),
+                            ),
+                        )
+                    ),
+                    select(Receipt.id)
+                    .where(
+                        Receipt.payment_id == Payment.id,
+                        ilike_contains(Receipt.receipt_number, contains),
+                    )
+                    .exists(),
+                )
+            )
+
+        total = (await self.session.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+        offset = (page - 1) * page_size
+        res = await self.session.execute(
+            stmt.options(
+                selectinload(Payment.group),
+                selectinload(Payment.obligation),
+                selectinload(Payment.fee),
+            )
+            .order_by(Payment.paid_at.desc().nullslast(), Payment.created_at.desc())
+            .limit(page_size)
+            .offset(offset)
+        )
+        payments = list(res.scalars().all())
+
+        payment_ids = [p.id for p in payments]
+        receipt_map: dict[uuid.UUID, Receipt] = {}
+        method_map: dict[uuid.UUID, str] = {}
+        user_map: dict[uuid.UUID, str] = {}
+
+        if payment_ids:
+            rc_res = await self.session.execute(
+                select(Receipt).where(Receipt.payment_id.in_(payment_ids))
+            )
+            for r in rc_res.scalars().all():
+                receipt_map[r.payment_id] = r
+
+            tx_res = await self.session.execute(
+                select(PaymentTransaction.payment_id, PaymentTransaction.payment_method)
+                .where(
+                    PaymentTransaction.payment_id.in_(payment_ids),
+                    PaymentTransaction.status == PaymentStatus.SUCCESS.value,
+                )
+                .order_by(PaymentTransaction.created_at.desc())
+            )
+            for pid, m in tx_res.all():
+                if pid not in method_map and m:
+                    method_map[pid] = m
+
+            creator_ids = list({p.created_by for p in payments if p.created_by})
+            if creator_ids:
+                u_res = await self.session.execute(
+                    select(User.id, User.full_name).where(User.id.in_(creator_ids))
+                )
+                for uid, uname in u_res.all():
+                    if uname:
+                        user_map[uid] = uname
+
+        items: list[dict[str, Any]] = []
+        for p in payments:
+            rc = receipt_map.get(p.id)
+            fy = (
+                (rc.financial_year if rc else None)
+                or (p.obligation.billing_period if p.obligation else None)
+                or (p.fee.financial_year if p.fee else None)
+                or (financial_year_for(p.paid_at) if p.paid_at else financial_year_for())
+            )
+            group_name = (
+                (p.group.name if p.group else None)
+                or (p.obligation.group_name if p.obligation else None)
+                or (rc.group_name if rc else None)
+            )
+            receipt_url = (
+                rc.download_url
+                if rc
+                else f"{settings.public_base_url.rstrip('/')}/api/v1/payments/{p.id}/receipt/download"
+            )
+            item = AnnualFeeHistoryItem(
+                id=p.id,
+                order_id=p.order_id,
+                transaction_id=p.provider_reference,
+                receipt_no=rc.receipt_number if rc else None,
+                receipt_url=receipt_url,
+                group_id=p.group_id,
+                group_name=group_name,
+                financial_year=fy,
+                member_count=p.obligation.member_count_snapshot if p.obligation else None,
+                rate_per_member=float(p.obligation.rate_per_member) if p.obligation else None,
+                amount=Decimal(str(p.amount)),
+                currency=p.currency,
+                status=p.status,
+                paid_by_user_id=p.created_by,
+                paid_by_name=(user_map.get(p.created_by) if p.created_by else None) or (rc.payer_name if rc else None),
+                payment_method=method_map.get(p.id) or (rc.payment_method if rc else None) or "ONLINE",
+                paid_at=p.paid_at,
+                created_at=p.created_at,
+            )
+            items.append(item.model_dump(mode="json"))
+
+        pagination = {
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
+        }
+        return items, pagination
+
+    async def list_advertisement_payments(
+        self,
+        *,
+        user: Any,
+        my_only: bool = False,
+        group_id: uuid.UUID | None = None,
+        search: str | None = None,
+        status: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """List Advertisement payments (strictly isolated from fees & contributions)."""
+        from app.core.constants import RoleName, resolve_role_name
+        from app.models.advertisement import Advertisement
+        from app.repositories.search_utils import ilike_contains, like_patterns
+        from app.schemas.payment import AdvertisementHistoryItem
+
+        role = resolve_role_name(user.role.name) if user and user.role else RoleName.MEMBER
+        target_status = status or PaymentStatus.SUCCESS.value
+
+        stmt = select(Payment).where(
+            Payment.workflow.in_(
+                [
+                    PaymentWorkflow.ADVERTISEMENT_SUBSCRIPTION.value,
+                    PaymentWorkflow.GUEST_ADVERTISEMENT.value,
+                ]
+            ),
+            Payment.status == target_status,
+        )
+
+        if my_only:
+            user_id = getattr(user, "id", None)
+            if user_id is None:
+                stmt = stmt.where(Payment.id.is_(None))
+            else:
+                stmt = stmt.where(
+                    or_(
+                        Payment.created_by == user_id,
+                        Payment.id.in_(
+                            select(Advertisement.payment_id).where(
+                                Advertisement.advertiser_id == user_id,
+                                Advertisement.payment_id.isnot(None),
+                            )
+                        ),
+                        Payment.provider_metadata.contains(f'"user_id": "{user_id}"'),
+                    )
+                )
+        else:
+            if role != RoleName.SUPER_ADMIN:
+                raise ForbiddenException("Requires SUPER_ADMIN role")
+            if group_id:
+                stmt = stmt.where(Payment.group_id == group_id)
+
+        if search and search.strip():
+            _, _, contains, _ = like_patterns(search.strip())
+            stmt = stmt.where(
+                or_(
+                    ilike_contains(Payment.order_id, contains),
+                    ilike_contains(Payment.provider_reference, contains),
+                    ilike_contains(Payment.provider_metadata, contains),
+                    Payment.id.in_(
+                        select(Advertisement.payment_id).where(
+                            Advertisement.payment_id.isnot(None),
+                            or_(
+                                ilike_contains(Advertisement.title, contains),
+                                ilike_contains(Advertisement.person_name, contains),
+                                ilike_contains(Advertisement.mobile_number, contains),
+                            ),
+                        )
+                    ),
+                    select(Receipt.id)
+                    .where(
+                        Receipt.payment_id == Payment.id,
+                        ilike_contains(Receipt.receipt_number, contains),
+                    )
+                    .exists(),
+                )
+            )
+
+        total = (await self.session.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
+        offset = (page - 1) * page_size
+        res = await self.session.execute(
+            stmt.options(selectinload(Payment.group))
+            .order_by(Payment.paid_at.desc().nullslast(), Payment.created_at.desc())
+            .limit(page_size)
+            .offset(offset)
+        )
+        payments = list(res.scalars().all())
+
+        payment_ids = [p.id for p in payments]
+        receipt_map: dict[uuid.UUID, Receipt] = {}
+        ad_map: dict[uuid.UUID, Advertisement] = {}
+        method_map: dict[uuid.UUID, str] = {}
+
+        if payment_ids:
+            rc_res = await self.session.execute(
+                select(Receipt).where(Receipt.payment_id.in_(payment_ids))
+            )
+            for r in rc_res.scalars().all():
+                receipt_map[r.payment_id] = r
+
+            ad_res = await self.session.execute(
+                select(Advertisement).where(Advertisement.payment_id.in_(payment_ids))
+            )
+            for a in ad_res.scalars().all():
+                if a.payment_id:
+                    ad_map[a.payment_id] = a
+
+            tx_res = await self.session.execute(
+                select(PaymentTransaction.payment_id, PaymentTransaction.payment_method)
+                .where(
+                    PaymentTransaction.payment_id.in_(payment_ids),
+                    PaymentTransaction.status == PaymentStatus.SUCCESS.value,
+                )
+                .order_by(PaymentTransaction.created_at.desc())
+            )
+            for pid, m in tx_res.all():
+                if pid not in method_map and m:
+                    method_map[pid] = m
+
+        items: list[dict[str, Any]] = []
+        for p in payments:
+            rc = receipt_map.get(p.id)
+            ad = ad_map.get(p.id)
+            meta: dict[str, Any] = {}
+            if p.provider_metadata:
+                try:
+                    meta = (
+                        json.loads(p.provider_metadata)
+                        if isinstance(p.provider_metadata, str)
+                        else dict(p.provider_metadata or {})
+                    )
+                except Exception:
+                    meta = {}
+
+            receipt_url = (
+                rc.download_url
+                if rc
+                else f"{settings.public_base_url.rstrip('/')}/api/v1/payments/{p.id}/receipt/download"
+            )
+            item = AdvertisementHistoryItem(
+                id=p.id,
+                advertisement_id=ad.id if ad else None,
+                title=(ad.title if ad else None) or meta.get("title"),
+                advertiser_type=(ad.advertiser_type if ad else None) or meta.get("advertiser_type"),
+                advertiser_name=(ad.person_name if ad else None) or meta.get("person_name") or (rc.payer_name if rc else None),
+                advertiser_phone=(ad.mobile_number if ad else None) or meta.get("mobile_number") or (rc.payer_phone if rc else None),
+                group_id=p.group_id,
+                group_name=(p.group.name if p.group else None) or (rc.group_name if rc else None),
+                order_id=p.order_id,
+                transaction_id=p.provider_reference,
+                receipt_no=rc.receipt_number if rc else None,
+                receipt_url=receipt_url,
+                amount=Decimal(str(p.amount)),
+                currency=p.currency,
+                status=p.status,
+                payment_method=method_map.get(p.id) or meta.get("payment_method") or (rc.payment_method if rc else None) or "ONLINE",
+                paid_at=p.paid_at,
+                created_at=p.created_at,
+            )
+            items.append(item.model_dump(mode="json"))
+
+        pagination = {
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "total_pages": (total + page_size - 1) // page_size if total > 0 else 0,
+        }
+        return items, pagination
 
