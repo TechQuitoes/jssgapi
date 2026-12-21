@@ -340,9 +340,7 @@ async def test_notification_message_formatting():
     added_notifications = []
     mock_session.add = lambda obj: added_notifications.append(obj)
 
-    with patch("app.services.notification_service.send_push_notification_to_user", new_callable=AsyncMock), \
-         patch("app.services.notification_service.get_admin_user_ids", new_callable=AsyncMock) as mock_admin_ids, \
-         patch("app.services.notification_service.send_push_notification_to_users", new_callable=AsyncMock):
+    with patch("app.services.notification_service.get_admin_user_ids", new_callable=AsyncMock) as mock_admin_ids:
 
         mock_admin_ids.return_value = [uuid.uuid4()]
         target_member_user_id = uuid.uuid4()

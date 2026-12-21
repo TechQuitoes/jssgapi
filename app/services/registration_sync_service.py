@@ -1459,6 +1459,9 @@ class RegistrationSyncService:
         if has_member_photo:
             assignments.pop("profile_photo_url", None)
         if assignments:
+            from app.services.translate_service import translate_member_update_dict
+
+            await translate_member_update_dict(member, assignments)
             assignments["updated_by"] = current_user_id
             assignments["id"] = member.id
             assignments_sql = ", ".join(
@@ -1524,6 +1527,9 @@ class RegistrationSyncService:
         member.user = user
         member.family_members = []
         member.professional_info = []
+        from app.services.translate_service import auto_translate_entities
+
+        await auto_translate_entities([member], is_new=True)
         self.session.add(member)
         await self.session.flush()
 

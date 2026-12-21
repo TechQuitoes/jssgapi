@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import logging
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -19,7 +18,6 @@ from app.core.scope import AccessScope
 from app.integrations.whatsapp import send_celebration_whatsapp_wish
 from app.models.celebration_wish_log import CelebrationWishLog
 from app.models.member import Member
-from app.models.notification import Notification
 from app.models.user import User
 from app.schemas.celebration import AnniversaryOut, BirthdayOut
 from app.services.audit_service import AuditService
@@ -28,7 +26,6 @@ from app.services.celebration_service import (
     resolve_anniversary_couple_names,
     resolve_birthday_recipient_names,
 )
-from app.services.notification_service import send_push_notification_to_user
 
 logger = logging.getLogger(__name__)
 
@@ -326,8 +323,6 @@ class CelebrationAutoWishService:
                     member_name=item.member.full_name,
                     spouse_name=item.spouse.full_name if item.spouse else None,
                 )
-                notif_type = "BIRTHDAY"
-                push_title = "🎂 जन्मदिन की हार्दिक शुभकामनाएँ!"
             elif occasion == "spouse_birthday":
                 if spouse_uid:
                     target_user_ids = [spouse_uid]
@@ -346,8 +341,6 @@ class CelebrationAutoWishService:
                     member_name=item.member.full_name,
                     spouse_name=item.spouse.full_name if item.spouse else None,
                 )
-                notif_type = "BIRTHDAY"
-                push_title = "🎂 जन्मदिन की हार्दिक शुभकामनाएँ!"
             else:
                 target_user_ids = list(
                     dict.fromkeys(
@@ -368,8 +361,6 @@ class CelebrationAutoWishService:
                     member_name=item.member.full_name,
                     spouse_name=item.spouse.full_name if item.spouse else None,
                 )
-                notif_type = "ANNIVERSARY"
-                push_title = "💐 विवाह वर्षगांठ की हार्दिक शुभकामनाएँ!"
 
             primary_user_id = target_user_ids[0] if target_user_ids else None
             primary_phone = whatsapp_phones[0] if whatsapp_phones else None
@@ -408,62 +399,6 @@ class CelebrationAutoWishService:
                 "recipient_user_ids": [str(u) for u in target_user_ids],
                 "whatsapp_phones": whatsapp_phones,
             }
-
-            if cfg.send_via_push_notification:
-                if not target_user_ids:
-                    details["push_status"] = "skipped_no_active_user"
-                for uid in target_user_ids:
-                    try:
-                        notif = Notification(
-                            recipient_id=uid,
-                            title=push_title,
-                            body=item.wish_message_hi,
-                            data=json.dumps(
-                                {
-                                    "category": "celebration",
-                                    "notification_type": notif_type,
-                                    "occasion": occasion,
-                                    "member_id": str(member_id),
-                                    "wish_date": wish_date.isoformat(),
-                                    "wish_message_hi": item.wish_message_hi,
-                                    "wish_message_en": item.wish_message_en,
-                                    "link": "/celebrations",
-                                },
-                                ensure_ascii=False,
-                            ),
-                            notification_type=notif_type,
-                            entity_type="celebration",
-                            entity_id=member_id,
-                            sent_at=datetime.now(UTC),
-                        )
-                        self.session.add(notif)
-                        await self.session.flush()
-                        in_app_saved = True
-
-                        delivered = await send_push_notification_to_user(
-                            self.session,
-                            uid,
-                            title=push_title,
-                            body=item.wish_message_hi,
-                            data={
-                                "category": "celebration",
-                                "notification_type": notif_type,
-                                "occasion": occasion,
-                                "member_id": str(member_id),
-                                "notification_id": str(notif.id),
-                                "wish_date": wish_date.isoformat(),
-                                "link": "/celebrations",
-                            },
-                        )
-                        if delivered > 0:
-                            push_sent = True
-                    except Exception as exc:
-                        logger.warning(
-                            "Push/In-App celebration wish failed for user %s: %s",
-                            uid,
-                            exc,
-                        )
-                        errors.append(f"push({uid}): {exc}")
 
             if cfg.send_via_whatsapp:
                 if not whatsapp_phones:

@@ -10,9 +10,7 @@ import pytest
 from app.models.notification import Notification
 from app.models.user import Role, User
 from app.repositories.notification_repository import NotificationRepository
-from app.services.notification_service import (
-    create_payment_notification,
-)
+from app.services.notification_service import create_payment_notification
 
 
 def _make_user(role_name: str, group_id: uuid.UUID | None = None) -> User:
@@ -114,12 +112,14 @@ def test_member_notification_access():
 
     # Verify SQL filter conditions for member
     filters = repo._apply_filters(current_user=member_user)
-    assert len(filters) == 1
-    # Filter must enforce recipient_id == member_user.id
-    compiled_filter = str(filters[0].compile(compile_kwargs={"literal_binds": True}))
+    assert len(filters) == 2
+    compiled_filter = " AND ".join(
+        str(f.compile(compile_kwargs={"literal_binds": True})) for f in filters
+    )
     assert (
         member_user.id.hex in compiled_filter or str(member_user.id) in compiled_filter
     )
+    assert "CONTRIBUTION" in compiled_filter
     assert "IS NULL" not in compiled_filter
 
 
@@ -210,13 +210,22 @@ def test_group_admin_notification_access():
         ),
     )
 
-    # 6. Direct notification to Group Admin A
-    direct_notif = Notification(
+    # 6. Direct non-payment notification to Group Admin A (must be excluded)
+    direct_general_notif = Notification(
         id=uuid.uuid4(),
         recipient_id=group_admin_a.id,
         notification_type="GENERAL",
         title="Direct Notice",
         data=json.dumps({"category": "general"}),
+    )
+
+    # 7. Direct payment notification to Group Admin A (allowed)
+    direct_payment_notif = Notification(
+        id=uuid.uuid4(),
+        recipient_id=group_admin_a.id,
+        notification_type="GROUP_PAYMENT",
+        title="वार्षिक शुल्क भुगतान प्राप्त हुआ",
+        data=json.dumps({"category": "group_payment", "amount": 10000.0}),
     )
 
     # Access checks for Group Admin A
@@ -228,8 +237,12 @@ def test_group_admin_notification_access():
         repo.can_user_access(group_a_fee, group_admin_a, group_ids=[group_a_id]) is True
     )
     assert (
-        repo.can_user_access(direct_notif, group_admin_a, group_ids=[group_a_id])
+        repo.can_user_access(direct_payment_notif, group_admin_a, group_ids=[group_a_id])
         is True
+    )
+    assert (
+        repo.can_user_access(direct_general_notif, group_admin_a, group_ids=[group_a_id])
+        is False
     )
 
     # Must NOT access Group B notifications
@@ -247,10 +260,15 @@ def test_group_admin_notification_access():
         repo.can_user_access(ad_notif, group_admin_a, group_ids=[group_a_id]) is False
     )
 
-    # Verify SQL filter conditions for Group Admin A
+    # Verify SQL filter conditions for Group Admin A (filters[0] is payment-only, filters[1] is role scope)
     filters = repo._apply_filters(current_user=group_admin_a, group_ids=[group_a_id])
-    compiled_filter = str(filters[0].compile(compile_kwargs={"literal_binds": True}))
+    compiled_filter = " AND ".join(
+        str(f.compile(compile_kwargs={"literal_binds": True})) for f in filters
+    )
 
+    # Must restrict to payment/donation types
+    assert "CONTRIBUTION" in compiled_filter
+    assert "GROUP_PAYMENT" in compiled_filter
     # Must include group A ID
     assert str(group_a_id) in compiled_filter
     # Must NOT include group B ID
@@ -267,8 +285,8 @@ def test_group_admin_notification_access():
 
 
 def test_super_admin_notification_access():
-    """Super Admin sees all notifications: all contributions, fee payments,
-    advertisements, broadcasts, and personal notifications.
+    """Super Admin sees all payment & donation notifications (contributions, fee payments,
+    advertisements), and NEVER sees non-payment notifications.
     """
     session = MagicMock()
     repo = NotificationRepository(session)
@@ -307,22 +325,33 @@ def test_super_admin_notification_access():
         data=json.dumps({"category": "ad_payment", "amount": 2500.0}),
     )
 
-    # 4. Direct notification to Super Admin
-    direct_notif = Notification(
+    # 4. Non-payment notifications (must be excluded even for Super Admin)
+    general_notif = Notification(
         id=uuid.uuid4(),
         recipient_id=super_admin.id,
         notification_type="GENERAL",
         title="Super Admin Direct",
     )
+    reg_notif = Notification(
+        id=uuid.uuid4(),
+        recipient_id=super_admin.id,
+        notification_type="MEMBER_REGISTRATION",
+        title="New Member Registration",
+    )
 
     assert repo.can_user_access(contrib_notif, super_admin) is True
     assert repo.can_user_access(fee_notif, super_admin) is True
     assert repo.can_user_access(ad_notif, super_admin) is True
-    assert repo.can_user_access(direct_notif, super_admin) is True
+    assert repo.can_user_access(general_notif, super_admin) is False
+    assert repo.can_user_access(reg_notif, super_admin) is False
 
     # SQL filters for Super Admin
     filters = repo._apply_filters(current_user=super_admin)
-    compiled = str(filters[0].compile(compile_kwargs={"literal_binds": True}))
+    compiled = " AND ".join(
+        str(f.compile(compile_kwargs={"literal_binds": True})) for f in filters
+    )
+    assert "CONTRIBUTION" in compiled
+    assert "AD_PAYMENT" in compiled
     assert "notifications.recipient_id IS NULL" in compiled
     assert super_admin.id.hex in compiled or str(super_admin.id) in compiled
 
@@ -338,52 +367,35 @@ def test_unauthenticated_user_access():
 
 
 @pytest.mark.asyncio
-async def test_ad_payment_push_notification_strictly_super_admin():
-    """When category='ad_payment', admin push notifications must be targeted ONLY to Super Admins,
-    not to Group Admins.
+async def test_ad_payment_notification_creates_member_and_admin_db_rows():
+    """When category='ad_payment', DB notifications are created for advertiser and admin view
+    without triggering any FCM push notifications.
     """
     session = AsyncMock()
     session.add = MagicMock()
     mock_exec_res = MagicMock()
     mock_exec_res.scalar_one_or_none.return_value = None
     session.execute.return_value = mock_exec_res
-    super_admin_id = uuid.uuid4()
     advertiser_id = uuid.uuid4()
 
-    with (
-        patch(
-            "app.services.notification_service.get_admin_user_ids",
-            new_callable=AsyncMock,
-        ) as mock_get_admins,
-        patch(
-            "app.services.notification_service.send_push_notification_to_user",
-            new_callable=AsyncMock,
-        ) as mock_user_push,
-        patch(
-            "app.services.notification_service.send_push_notification_to_users",
-            new_callable=AsyncMock,
-        ) as mock_admin_push,
-    ):
-        mock_get_admins.return_value = [super_admin_id]
-        mock_user_push.return_value = 1
-        mock_admin_push.return_value = 1
+    notif = await create_payment_notification(
+        session,
+        category="ad_payment",
+        amount=Decimal("1500.00"),
+        purpose="Banner Ad",
+        receipt_no="pay_ad_12345",
+        recipient_id=advertiser_id,
+    )
 
-        notif = await create_payment_notification(
-            session,
-            category="ad_payment",
-            amount=Decimal("1500.00"),
-            purpose="Banner Ad",
-            receipt_no="pay_ad_12345",
-            recipient_id=advertiser_id,
-        )
-
-        assert notif is not None
-        # Verify get_admin_user_ids was called with group_id=None (Super Admins only)
-        mock_get_admins.assert_called_once_with(session, group_id=None)
-        mock_admin_push.assert_called_once()
-        admin_call_args = mock_admin_push.call_args
-        assert admin_call_args[0][1] == [super_admin_id]
-        assert admin_call_args[1]["title"] == "नया विज्ञापन भुगतान प्राप्त हुआ"
+    assert notif is not None
+    assert session.add.call_count == 2
+    member_notif = session.add.call_args_list[0][0][0]
+    admin_notif = session.add.call_args_list[1][0][0]
+    assert member_notif.recipient_id == advertiser_id
+    assert member_notif.notification_type == "AD_PAYMENT"
+    assert admin_notif.recipient_id is None
+    assert admin_notif.notification_type == "AD_PAYMENT"
+    assert admin_notif.title == "नया विज्ञापन भुगतान प्राप्त हुआ"
 
 
 @pytest.mark.asyncio
@@ -518,3 +530,137 @@ async def test_endpoint_mark_read_and_read_all_scoping():
     compiled_stmt = str(call_args.compile(compile_kwargs={"literal_binds": True}))
     assert member_user.id.hex in compiled_stmt or str(member_user.id) in compiled_stmt
     assert "recipient_id IS NULL" not in compiled_stmt
+
+
+@pytest.mark.asyncio
+async def test_endpoint_delete_notification_scoping():
+    from datetime import UTC, datetime
+
+    from app.api.v1.notifications import delete_notification
+    from app.core.exceptions import NotFoundException
+
+    db = AsyncMock()
+    db.delete = AsyncMock()
+    mock_res = MagicMock()
+    mock_res.scalars.return_value.all.return_value = []
+    mock_res.scalar_one_or_none.return_value = None
+    db.execute.return_value = mock_res
+
+    group_a_id = uuid.uuid4()
+    member_user = _make_user("MEMBER")
+    group_admin_a = _make_user("GROUP_ADMIN", group_id=group_a_id)
+    now = datetime.now(UTC)
+
+    # Member's own payment notification -> can delete
+    own_notif = Notification(
+        id=uuid.uuid4(),
+        recipient_id=member_user.id,
+        notification_type="CONTRIBUTION",
+        title="सहयोग प्राप्त हुआ",
+        is_read=False,
+        created_at=now,
+        updated_at=now,
+        data=json.dumps({"category": "contribution", "amount": 500.0}),
+    )
+
+    # Admin notification -> member cannot delete (404)
+    admin_notif = Notification(
+        id=uuid.uuid4(),
+        recipient_id=None,
+        notification_type="CONTRIBUTION",
+        title="नया सहयोग प्राप्त हुआ",
+        is_read=False,
+        created_at=now,
+        updated_at=now,
+        data=json.dumps(
+            {"category": "contribution", "amount": 500.0, "group_id": str(group_a_id)}
+        ),
+    )
+
+    with patch.object(
+        NotificationRepository, "get_by_id", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = admin_notif
+        with pytest.raises(NotFoundException):
+            await delete_notification(admin_notif.id, current_user=member_user, db=db)
+        assert db.delete.call_count == 0
+
+    with patch.object(
+        NotificationRepository, "get_by_id", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = own_notif
+        res = await delete_notification(own_notif.id, current_user=member_user, db=db)
+        assert res["success"] is True
+        assert res["data"]["deleted_id"] == str(own_notif.id)
+        db.delete.assert_awaited_once_with(own_notif)
+
+    # Group admin can delete own group's notification
+    db.delete.reset_mock()
+    with patch.object(
+        NotificationRepository, "get_by_id", new_callable=AsyncMock
+    ) as mock_get:
+        mock_get.return_value = admin_notif
+        res = await delete_notification(admin_notif.id, current_user=group_admin_a, db=db)
+        assert res["success"] is True
+        db.delete.assert_awaited_once_with(admin_notif)
+
+
+@pytest.mark.asyncio
+async def test_endpoint_clear_notifications_scoping():
+    from app.api.v1.notifications import clear_notifications
+
+    db = AsyncMock()
+    mock_res = MagicMock()
+    mock_res.scalars.return_value.all.return_value = []
+    mock_res.scalar_one_or_none.return_value = None
+    mock_res.rowcount = 3
+    db.execute.return_value = mock_res
+
+    member_user = _make_user("MEMBER")
+
+    res = await clear_notifications(current_user=member_user, db=db, category=None)
+    assert res["success"] is True
+    assert res["data"]["deleted_count"] == 3
+
+    delete_stmt = db.execute.call_args[0][0]
+    compiled = str(delete_stmt.compile(compile_kwargs={"literal_binds": True}))
+    assert "DELETE FROM notifications" in compiled
+    assert member_user.id.hex in compiled or str(member_user.id) in compiled
+    assert "CONTRIBUTION" in compiled
+    assert "recipient_id IS NULL" not in compiled
+
+
+@pytest.mark.asyncio
+async def test_endpoint_list_notifications_unread_only_uses_sql_filter():
+    from app.api.v1.notifications import list_notifications
+
+    db = AsyncMock()
+    mock_res = MagicMock()
+    mock_res.scalars.return_value.all.return_value = []
+    mock_res.scalar_one_or_none.return_value = None
+    mock_res.scalar.return_value = 0
+    db.execute.return_value = mock_res
+
+    member_user = _make_user("MEMBER")
+
+    with (
+        patch.object(
+            NotificationRepository, "list_for_user", new_callable=AsyncMock
+        ) as mock_list,
+        patch.object(
+            NotificationRepository, "count_unread", new_callable=AsyncMock
+        ) as mock_count,
+    ):
+        mock_list.return_value = []
+        mock_count.return_value = 0
+        res = await list_notifications(
+            db=db,
+            current_user=member_user,
+            category=None,
+            unread_only=True,
+            page=1,
+            page_size=20,
+        )
+        assert res["success"] is True
+        assert res["data"] == {"unread_count": 0, "items": []}
+        assert mock_list.call_args.kwargs["unread_only"] is True

@@ -63,14 +63,7 @@ from app.schemas.news import (  # noqa: F401
     NewsPublishRequest,
     NewsUpdate,
 )
-from app.schemas.notification import (  # noqa: F401
-    DeviceTokenOut,
-    DeviceTokenRegister,
-    NotificationBroadcastRequest,
-    NotificationCreate,
-    NotificationOut,
-    NotificationSendRequest,
-)
+from app.schemas.notification import NotificationOut  # noqa: F401
 from app.schemas.payment import (  # noqa: F401
     ContributionHistoryItem,
     ContributionManualRequest,

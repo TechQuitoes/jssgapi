@@ -1763,8 +1763,6 @@ async def approve_advertisement(
     await db.flush()
     await db.refresh(ad)
 
-    await AdvertisementService(db).notify_ad_decision(ad, approved=body.approve)
-
     return ok(
         "Advertisement status updated successfully", AdvertisementOut.model_validate(ad)
     )

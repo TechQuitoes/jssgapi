@@ -986,22 +986,6 @@ async def approve_member(
             action, user_id=current_user.id, entity_type="member", entity_id=member.id
         )
         await db.flush()
-
-        if is_guest and body.status == MemberStatus.APPROVED and member.user_id:
-            try:
-                from app.services.notification_service import (
-                    send_push_notification_to_user,
-                )
-
-                await send_push_notification_to_user(
-                    db,
-                    user_id=member.user_id,
-                    title="Account Approved",
-                    body="Your Guest account has been approved by Super Admin. You can now log in.",
-                    data={"type": "GUEST_APPROVED"},
-                )
-            except Exception:
-                pass
     else:
         raise BadRequestException("Use update endpoint for status changes")
     await invalidate_member_cache()

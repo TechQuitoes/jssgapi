@@ -1251,9 +1251,6 @@ class AdvertisementService:
         await self.session.flush()
         await self.session.refresh(ad)
 
-        if is_test_bypass:
-            await self.notify_super_admin_pending_ad(ad)
-
         return ad, order_payload, effective_payment_mode
 
     # ── Guest Ad Submission Wrapper (Backward Compatible) ──────────────
@@ -1869,125 +1866,6 @@ class AdvertisementService:
         await self.session.flush()
         await self.session.refresh(ad)
         return ad
-
-    # ── Notifications ──────────────────────────────────────────────────
-
-    async def notify_super_admin_pending_ad(self, ad: Advertisement) -> None:
-        """Notify Super Admins when a new advertisement awaits approval."""
-        try:
-            from app.services.notification_service import (
-                get_admin_user_ids,
-                send_push_notification_to_users,
-            )
-
-            now_dt = _now_utc()
-            role_label = (ad.advertiser_type or "USER").upper()
-            title = "New Advertisement Pending Approval"
-            body = (
-                f'"{ad.title}" submitted by {ad.person_name or "Advertiser"} '
-                f"({role_label}) is awaiting approval."
-            )
-            notif = Notification(
-                recipient_id=None,
-                title=title,
-                body=body,
-                data=json.dumps(
-                    {
-                        "type": "AD_PENDING_APPROVAL",
-                        "advertisement_id": str(ad.id),
-                        "title": ad.title,
-                        "advertiser_type": role_label,
-                        "payment_mode": ad.payment_mode,
-                        "link": "/admin/advertisements?tab=pending",
-                    }
-                ),
-                notification_type="AD_PENDING_APPROVAL",
-                entity_type="advertisement",
-                entity_id=ad.id,
-                sent_at=now_dt,
-            )
-            self.session.add(notif)
-            await self.session.flush()
-
-            admin_ids = await get_admin_user_ids(self.session, group_id=None)
-            target_ids = [uid for uid in admin_ids if uid != ad.advertiser_id]
-            if target_ids:
-                await send_push_notification_to_users(
-                    self.session,
-                    target_ids,
-                    title=title,
-                    body=body,
-                    data={
-                        "type": "AD_PENDING_APPROVAL",
-                        "advertisement_id": str(ad.id),
-                    },
-                )
-        except Exception as exc:
-            logger.warning("Could not notify Super Admin about pending ad: %s", exc)
-
-    async def notify_ad_decision(
-        self, ad: Advertisement, *, approved: bool
-    ) -> None:
-        """Send push + DB notification to the advertiser when Super Admin decides."""
-        if ad.advertiser_id is None:
-            return
-        is_guest = (ad.advertiser_type or "").upper() == RoleName.GUEST.value
-        try:
-            from app.services.notification_service import send_push_notification_to_user
-
-            if approved:
-                title = "Advertisement Approved"
-                body = (
-                    f'Your advertisement "{ad.title}" has been verified and approved. '
-                    "It is now live."
-                )
-                notif_type = "GUEST_AD_APPROVED" if is_guest else "AD_APPROVED"
-            else:
-                title = "Advertisement Rejected"
-                reason = ad.rejection_reason or "Rejected by Super Admin"
-                body = f'Your advertisement "{ad.title}" was rejected: {reason}'
-                notif_type = "GUEST_AD_REJECTED" if is_guest else "AD_REJECTED"
-
-            notif = Notification(
-                recipient_id=ad.advertiser_id,
-                title=title,
-                body=body,
-                data=json.dumps(
-                    {
-                        "type": notif_type,
-                        "advertisement_id": str(ad.id),
-                        "title": ad.title,
-                        "status": ad.status,
-                    }
-                ),
-                notification_type=notif_type,
-                entity_type="advertisement",
-                entity_id=ad.id,
-                sent_at=_now_utc(),
-            )
-            self.session.add(notif)
-            await self.session.flush()
-
-            await send_push_notification_to_user(
-                self.session,
-                user_id=ad.advertiser_id,
-                title=title,
-                body=body,
-                data={
-                    "type": notif_type,
-                    "advertisement_id": str(ad.id),
-                },
-            )
-        except Exception as exc:
-            logger.warning("Could not notify advertiser about ad decision: %s", exc)
-
-    async def notify_guest_ad_decision(
-        self, ad: Advertisement, *, approved: bool
-    ) -> None:
-        """Backward-compatible wrapper for guest ad decision notifications."""
-        if (ad.advertiser_type or "").upper() != RoleName.GUEST.value:
-            return
-        await self.notify_ad_decision(ad, approved=approved)
 
     # ── Cover & Large Image Management ─────────────────────────────────
 

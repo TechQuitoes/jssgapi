@@ -4,13 +4,13 @@ import json
 import logging
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.notification import DeviceToken, Notification
+from app.models.notification import Notification
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -26,23 +26,6 @@ def format_currency_inr(amount: Decimal | float | int) -> str:
         return f"₹{amt:,.2f}"
     except Exception:
         return f"₹{amount}"
-
-
-async def get_active_device_tokens(session: AsyncSession, user_id: UUID) -> list[str]:
-    """Fetch user's active device tokens from database."""
-    try:
-        result = await session.execute(
-            select(DeviceToken.token).where(
-                DeviceToken.user_id == user_id,
-                DeviceToken.is_active.is_(True),
-            )
-        )
-        return [t for t in result.scalars().all() if t]
-    except Exception as exc:
-        logger.warning(
-            "Failed to query active device tokens for user %s: %s", user_id, exc
-        )
-        return []
 
 
 async def get_admin_user_ids(
@@ -177,134 +160,6 @@ async def get_group_admin_group_ids(session: AsyncSession, user: User) -> list[U
     return list(group_ids)
 
 
-async def send_push_notification_to_user(
-    session: AsyncSession,
-    user_id: UUID,
-    title: str,
-    body: str,
-    data: dict[str, Any] | None = None,
-) -> int:
-    """Fetch active device tokens for user and send FCM push notifications.
-
-    Returns the number of successfully delivered pushes.
-    Catches all exceptions so calling flows are never interrupted.
-    """
-    try:
-        from app.integrations.firebase import send_fcm_push_async
-
-        stmt = select(DeviceToken).where(
-            DeviceToken.user_id == user_id,
-            DeviceToken.is_active.is_(True),
-        )
-        res = await session.execute(stmt)
-        device_tokens = list(res.scalars().all())
-        if not device_tokens:
-            logger.info("No active device tokens found for user %s", user_id)
-            return 0
-
-        success_count = 0
-        for dt in device_tokens:
-            try:
-                ok = await send_fcm_push_async(
-                    device_token=dt.token,
-                    title=title,
-                    body=body,
-                    data=data,
-                )
-                if ok:
-                    success_count += 1
-            except Exception as e:
-                logger.warning(
-                    "Failed to send push to token %s...: %s", dt.token[:15], e
-                )
-
-        logger.info(
-            "FCM Push delivered to %d/%d devices for user %s",
-            success_count,
-            len(device_tokens),
-            user_id,
-        )
-        return success_count
-    except Exception as exc:
-        logger.error("Failed to send push notification to user %s: %s", user_id, exc)
-        return 0
-
-
-async def send_push_notification_to_users(
-    session: AsyncSession,
-    user_ids: list[UUID],
-    title: str,
-    body: str,
-    data: dict[str, Any] | None = None,
-) -> int:
-    """Send push notification to all active devices of the specified list of users via multicast."""
-    if not user_ids:
-        return 0
-    try:
-        from app.integrations.firebase import send_fcm_multicast_async
-
-        stmt = select(DeviceToken.token).where(
-            DeviceToken.user_id.in_(user_ids),
-            DeviceToken.is_active.is_(True),
-        )
-        res = await session.execute(stmt)
-        tokens = list(
-            dict.fromkeys([t for t in res.scalars().all() if t and t.strip()])
-        )
-        if not tokens:
-            logger.info("No active device tokens found for %d users", len(user_ids))
-            return 0
-
-        success = await send_fcm_multicast_async(tokens, title, body, data)
-        logger.info(
-            "Push notification delivered to %d/%d devices for %d users",
-            success,
-            len(tokens),
-            len(user_ids),
-        )
-        return success
-    except Exception as exc:
-        logger.error("Failed to send push to users: %s", exc)
-        return 0
-
-
-async def broadcast_push_notification(
-    session: AsyncSession,
-    title: str,
-    body: str,
-    data: dict[str, Any] | None = None,
-    user_ids: list[UUID] | None = None,
-) -> int:
-    """Send FCM push notification to all active device tokens (across ALL roles: MEMBER, GROUP_ADMIN, SUPER_ADMIN)
-    or a specific list of user IDs.
-    """
-    try:
-        from app.integrations.firebase import send_fcm_multicast_async
-
-        stmt = select(DeviceToken.token).where(DeviceToken.is_active.is_(True))
-        if user_ids is not None:
-            stmt = stmt.where(DeviceToken.user_id.in_(user_ids))
-
-        res = await session.execute(stmt)
-        tokens = list(
-            dict.fromkeys([t for t in res.scalars().all() if t and t.strip()])
-        )
-        if not tokens:
-            logger.info("No active device tokens found for broadcast")
-            return 0
-
-        success = await send_fcm_multicast_async(tokens, title, body, data)
-        logger.info(
-            "Broadcast push notification delivered to %d/%d active devices across all roles",
-            success,
-            len(tokens),
-        )
-        return success
-    except Exception as exc:
-        logger.error("Broadcast push notification failed: %s", exc)
-        return 0
-
-
 async def create_payment_notification(
     session: AsyncSession,
     *,
@@ -322,7 +177,7 @@ async def create_payment_notification(
     sent_at: datetime | None = None,
     link: str | None = None,
 ) -> Notification | None:
-    """Create a payment or contribution notification in the database and trigger FCM pushes:
+    """Create a payment or contribution in-app notification in the database:
 
     a) Payer / Member: Receives a personalized confirmation ("आपका ₹X का सहयोग सफलतापूर्वक प्राप्त हुआ, धन्यवाद!")
     b) Group Admins & Super Admins: Receive an admin alert ("₹X का नया सहयोग प्राप्त हुआ - {donor_name}")
@@ -445,65 +300,6 @@ async def create_payment_notification(
         )
         session.add(admin_notif)
         await session.flush()
-
-        # 4. Trigger FCM Push Notifications
-        try:
-            # a) Send Member Push Notification
-            if recipient_id:
-                member_payload = {
-                    "category": category,
-                    "amount": str(amount),
-                    "donor_name": donor_name or "",
-                    "group_name": group_name or "",
-                    "receipt_no": receipt_no or "",
-                    "order_id": order_id or "",
-                    "notification_type": notification_type,
-                    "notification_id": str(
-                        member_notif.id if member_notif else admin_notif.id
-                    ),
-                    "target": "member",
-                }
-                await send_push_notification_to_user(
-                    session,
-                    recipient_id,
-                    title=member_push_title,
-                    body=member_push_body,
-                    data=member_payload,
-                )
-
-            # b) Send Admin Push Notification (to GROUP_ADMIN of that group + all SUPER_ADMINs)
-            if category == "ad_payment":
-                # Advertisements are platform-level: only Super Admins receive notification
-                admin_user_ids = await get_admin_user_ids(session, group_id=None)
-            else:
-                # Group payment / contribution: Super Admins + Group Admin of that group
-                admin_user_ids = await get_admin_user_ids(session, group_id=group_id)
-
-            target_admin_ids = [uid for uid in admin_user_ids if uid != recipient_id]
-
-            if target_admin_ids:
-                admin_payload = {
-                    "category": category,
-                    "amount": str(amount),
-                    "donor_name": donor_name or "",
-                    "group_name": group_name or "",
-                    "receipt_no": receipt_no or "",
-                    "order_id": order_id or "",
-                    "notification_type": notification_type,
-                    "notification_id": str(admin_notif.id),
-                    "target": "admin",
-                }
-                await send_push_notification_to_users(
-                    session,
-                    target_admin_ids,
-                    title=admin_push_title,
-                    body=admin_push_body,
-                    data=admin_payload,
-                )
-        except Exception as push_err:
-            logger.warning(
-                "FCM push alerts trigger failed (DB notification saved): %s", push_err
-            )
 
         return member_notif or admin_notif
     except Exception as exc:

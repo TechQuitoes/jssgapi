@@ -8,6 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
 
 from app.models.base import Base
+from app.services.translate_service import (
+    auto_translate_entities,
+    is_auto_translatable_model,
+)
 
 ModelT = TypeVar("ModelT", bound=Base)
 
@@ -20,6 +24,8 @@ class BaseRepository(Generic[ModelT]):
 
     async def create(self, **kwargs: Any) -> ModelT:
         instance = self.model(**kwargs)
+        if is_auto_translatable_model(self.model):
+            await auto_translate_entities([instance], is_new=True)
         self.session.add(instance)
         await self.session.flush()
         await self.session.refresh(instance)
@@ -43,6 +49,8 @@ class BaseRepository(Generic[ModelT]):
     async def update(self, instance: ModelT, **kwargs: Any) -> ModelT:
         for key, value in kwargs.items():
             setattr(instance, key, value)
+        if is_auto_translatable_model(type(instance)):
+            await auto_translate_entities([instance])
         await self.session.flush()
         await self.session.refresh(instance)
         return instance

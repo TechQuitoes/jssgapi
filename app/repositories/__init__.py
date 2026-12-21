@@ -18,7 +18,6 @@ from app.repositories.media_repository import MediaRepository  # noqa: F401
 from app.repositories.member_repository import MemberRepository  # noqa: F401
 from app.repositories.news_repository import NewsRepository  # noqa: F401
 from app.repositories.notification_repository import (  # noqa: F401
-    DeviceTokenRepository,
     NotificationRepository,
 )
 from app.repositories.payment_repository import (  # noqa: F401

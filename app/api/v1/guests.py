@@ -16,7 +16,6 @@ from app.models.user import Role, User
 from app.schemas.guest import GuestApproveRequest, GuestOut
 from app.services.audit_service import AuditService
 from app.services.member_deletion_service import hard_delete_rejected_account
-from app.services.notification_service import send_push_notification_to_user
 
 router = APIRouter(prefix="/guests", tags=["Guests"])
 
@@ -188,17 +187,6 @@ async def approve_guest(
             "reason": body.rejection_reason,
         },
     )
-
-    try:
-        await send_push_notification_to_user(
-            db,
-            user_id=user.id,
-            title="Guest Account Approved",
-            body="Your Guest account has been approved by Super Admin. You can now log in.",
-            data={"type": "GUEST_APPROVED"},
-        )
-    except Exception:
-        pass
 
     await invalidate_member_cache()
     await invalidate_group_cache()

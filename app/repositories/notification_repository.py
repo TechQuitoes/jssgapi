@@ -3,17 +3,48 @@ from __future__ import annotations
 import json
 from uuid import UUID
 
-from sqlalchemy import and_, func, not_, or_, select
+from sqlalchemy import and_, delete, func, not_, or_, select
 from sqlalchemy import false as sql_false
 
 from app.core.constants import RoleName, resolve_role_name
-from app.models.notification import DeviceToken, Notification
+from app.models.notification import Notification
 from app.models.user import User
 from app.repositories.base_repository import BaseRepository
+
+PAYMENT_NOTIFICATION_TYPES = ("CONTRIBUTION", "GROUP_PAYMENT", "AD_PAYMENT", "PAYMENT")
+PAYMENT_CATEGORIES = ("contribution", "group_payment", "ad_payment", "payment")
 
 
 class NotificationRepository(BaseRepository[Notification]):
     model = Notification
+
+    @staticmethod
+    def _payment_only_condition():
+        return or_(
+            Notification.notification_type.in_(PAYMENT_NOTIFICATION_TYPES),
+            *(
+                Notification.data.like(f'%"category": "{cat}"%')
+                for cat in PAYMENT_CATEGORIES
+            ),
+        )
+
+    @staticmethod
+    def _is_payment_notification(notification: Notification) -> bool:
+        if (notification.notification_type or "").upper() in PAYMENT_NOTIFICATION_TYPES:
+            return True
+        data_str = notification.data or ""
+        if data_str:
+            try:
+                parsed = json.loads(data_str)
+                if isinstance(parsed, dict):
+                    cat = str(parsed.get("category") or "").lower()
+                    if cat in PAYMENT_CATEGORIES:
+                        return True
+            except Exception:
+                pass
+            if any(f'"category": "{cat}"' in data_str for cat in PAYMENT_CATEGORIES):
+                return True
+        return False
 
     def _apply_filters(
         self,
@@ -40,7 +71,10 @@ class NotificationRepository(BaseRepository[Notification]):
             if resolved:
                 effective_role = resolved
 
-        # 2. Apply role-based scoping
+        # 2. Restrict strictly to payment & donation notifications
+        conds.append(self._payment_only_condition())
+
+        # 3. Apply role-based scoping
         if effective_role == RoleName.SUPER_ADMIN:
             # Super Admin sees everything: personal notifications + all admin/broadcast notifications
             conds.append(
@@ -156,7 +190,10 @@ class NotificationRepository(BaseRepository[Notification]):
         current_user: User,
         group_ids: list[UUID] | None = None,
     ) -> bool:
-        """Check if current_user has permission to view or mark read a specific notification."""
+        """Check if current_user has permission to view, mark read, or delete a notification."""
+        if not self._is_payment_notification(notification):
+            return False
+
         # 1. Direct recipient check
         if notification.recipient_id is not None:
             return notification.recipient_id == current_user.id
@@ -221,6 +258,7 @@ class NotificationRepository(BaseRepository[Notification]):
         category: str | None = None,
         current_user: User | None = None,
         group_ids: list[UUID] | None = None,
+        unread_only: bool = False,
     ) -> list[Notification]:
         filters = self._apply_filters(
             user_id=user_id,
@@ -228,6 +266,8 @@ class NotificationRepository(BaseRepository[Notification]):
             current_user=current_user,
             group_ids=group_ids,
         )
+        if unread_only:
+            filters.append(Notification.is_read.is_(False))
         result = await self.session.execute(
             select(Notification)
             .where(*filters)
@@ -280,20 +320,19 @@ class NotificationRepository(BaseRepository[Notification]):
         )
         return result.scalar() or 0
 
-
-class DeviceTokenRepository(BaseRepository[DeviceToken]):
-    model = DeviceToken
-
-    async def get_by_token(self, token: str) -> DeviceToken | None:
-        result = await self.session.execute(
-            select(DeviceToken).where(DeviceToken.token == token)
+    async def delete_for_user(
+        self,
+        user_id: UUID | None,
+        category: str | None = None,
+        current_user: User | None = None,
+        group_ids: list[UUID] | None = None,
+    ) -> int:
+        """Delete all visible payment/donation notifications matching role and optional category."""
+        filters = self._apply_filters(
+            user_id=user_id,
+            category=category,
+            current_user=current_user,
+            group_ids=group_ids,
         )
-        return result.scalar_one_or_none()
-
-    async def list_for_user(self, user_id) -> list[DeviceToken]:
-        result = await self.session.execute(
-            select(DeviceToken).where(
-                DeviceToken.user_id == user_id, DeviceToken.is_active.is_(True)
-            )
-        )
-        return list(result.scalars().all())
+        result = await self.session.execute(delete(Notification).where(*filters))
+        return int(result.rowcount or 0)

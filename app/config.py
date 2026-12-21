@@ -211,6 +211,7 @@ class Settings(BaseSettings):
     azure_translator_key: str = ""
     azure_translator_region: str = ""
     azure_translator_endpoint: str = "https://api.cognitive.microsofttranslator.com"
+    auto_translate_on_write: bool = True
 
 
     # Payment

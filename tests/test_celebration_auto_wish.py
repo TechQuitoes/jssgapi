@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -363,7 +362,7 @@ def test_celebration_settings_admin_only_and_defaults(
     assert data["auto_wish_enabled"] is True
     assert data["auto_wish_time"] == "08:00"
     assert data["send_via_whatsapp"] is True
-    assert data["send_via_push_notification"] is True
+    assert data["send_via_push_notification"] is False
     assert "{name}" in data["birthday_template_hi"]
     assert "{names}" in data["anniversary_template_en"]
 
@@ -525,29 +524,22 @@ def test_auto_wish_skips_when_disabled_and_sends_once_when_enabled(
     assert skip_data["skipped"] is True
     assert skip_data["processed"] == 0
 
-    # 2. Enable auto_wish_enabled -> send FCM Push + In-App + WhatsApp
+    # 2. Enable auto_wish_enabled -> send WhatsApp (FCM Push & celebration DB notifs removed)
     client.put(
         "/api/v1/celebrations/settings",
         headers=tokens["super"],
         json={
             "auto_wish_enabled": True,
             "send_via_whatsapp": True,
-            "send_via_push_notification": True,
+            "send_via_push_notification": False,
         },
     )
 
-    with (
-        patch(
-            "app.integrations.firebase.send_fcm_push_async",
-            new_callable=AsyncMock,
-            return_value=True,
-        ) as mock_fcm,
-        patch(
-            "app.services.celebration_auto_wish_service.send_celebration_whatsapp_wish",
-            new_callable=AsyncMock,
-            return_value=WhatsAppSendResult(success=True, message_id="wamid.ok"),
-        ) as mock_wa,
-    ):
+    with patch(
+        "app.services.celebration_auto_wish_service.send_celebration_whatsapp_wish",
+        new_callable=AsyncMock,
+        return_value=WhatsAppSendResult(success=True, message_id="wamid.ok"),
+    ) as mock_wa:
         run1 = client.post(
             "/api/v1/celebrations/auto-wish/run",
             headers=tokens["super"],
@@ -557,25 +549,12 @@ def test_auto_wish_skips_when_disabled_and_sends_once_when_enabled(
         data1 = run1.json()["data"]
         assert data1["skipped"] is False
         assert data1["processed"] >= 2  # member_birthday + anniversary
-        assert data1["push_sent_count"] >= 2
-        assert data1["in_app_saved_count"] >= 2
+        assert data1["push_sent_count"] == 0
+        assert data1["in_app_saved_count"] == 0
         assert data1["whatsapp_sent_count"] >= 2
-        assert mock_fcm.call_count >= 2
         assert mock_wa.call_count >= 2
 
-        # Verify FCM payload has category='celebration' and BIRTHDAY / ANNIVERSARY
-        fcm_types = {
-            call.kwargs["data"]["notification_type"]
-            for call in mock_fcm.call_args_list
-        }
-        fcm_categories = {
-            call.kwargs["data"]["category"] for call in mock_fcm.call_args_list
-        }
-        assert fcm_types == {"BIRTHDAY", "ANNIVERSARY"}
-        assert fcm_categories == {"celebration"}
-
         # 3. Second run on SAME day -> must skip duplicates!
-        mock_fcm.reset_mock()
         mock_wa.reset_mock()
         run2 = client.post(
             "/api/v1/celebrations/auto-wish/run",
@@ -586,22 +565,15 @@ def test_auto_wish_skips_when_disabled_and_sends_once_when_enabled(
         data2 = run2.json()["data"]
         assert data2["processed"] == 0
         assert data2["skipped_duplicate"] >= 2
-        assert mock_fcm.call_count == 0
         assert mock_wa.call_count == 0
 
-    # 4. Verify In-App notifications saved and readable under category=celebration
+    # 4. Verify non-payment celebration notifications are NOT shown
     notif_res = client.get(
         "/api/v1/notifications?category=celebration",
         headers=user_headers,
     )
     assert notif_res.status_code == 200, notif_res.text
-    notifs = notif_res.json()["data"]
-    assert len(notifs) == 2
-    assert {n["notification_type"] for n in notifs} == {"BIRTHDAY", "ANNIVERSARY"}
-    assert all(n["category"] == "celebration" for n in notifs)
-    for n in notifs:
-        parsed_data = json.loads(n["data"])
-        assert parsed_data["category"] == "celebration"
+    assert notif_res.json()["data"] == []
 
     # 5. Verify celebration_wish_logs endpoint lists both occasions
     logs_res = client.get(
@@ -616,7 +588,7 @@ def test_auto_wish_skips_when_disabled_and_sends_once_when_enabled(
     ]
     assert {row["occasion"] for row in logs} == {"member_birthday", "anniversary"}
     assert all(
-        row["push_sent"] and row["in_app_saved"] and row["whatsapp_sent"]
+        not row["push_sent"] and not row["in_app_saved"] and row["whatsapp_sent"]
         for row in logs
     )
 
@@ -680,18 +652,11 @@ def test_auto_wish_channel_toggles_and_spouse_birthday(
         },
     )
 
-    with (
-        patch(
-            "app.integrations.firebase.send_fcm_push_async",
-            new_callable=AsyncMock,
-            return_value=True,
-        ) as mock_fcm,
-        patch(
-            "app.services.celebration_auto_wish_service.send_celebration_whatsapp_wish",
-            new_callable=AsyncMock,
-            return_value=WhatsAppSendResult(success=True, message_id="wamid.sp"),
-        ) as mock_wa,
-    ):
+    with patch(
+        "app.services.celebration_auto_wish_service.send_celebration_whatsapp_wish",
+        new_callable=AsyncMock,
+        return_value=WhatsAppSendResult(success=True, message_id="wamid.sp"),
+    ) as mock_wa:
         res = client.post(
             "/api/v1/celebrations/auto-wish/run",
             headers=tokens["super"],
@@ -703,7 +668,6 @@ def test_auto_wish_channel_toggles_and_spouse_birthday(
         assert data["push_sent_count"] == 0
         assert data["in_app_saved_count"] == 0
         assert data["whatsapp_sent_count"] >= 1
-        assert mock_fcm.call_count == 0
         wa_phones = [c.kwargs["phone_number"] for c in mock_wa.call_args_list]
         assert spouse_phone in wa_phones
         wa_names = [c.kwargs["recipient_name"] for c in mock_wa.call_args_list]

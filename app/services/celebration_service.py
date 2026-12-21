@@ -95,7 +95,7 @@ DEFAULT_CELEBRATION_SETTINGS: dict[str, Any] = {
     "auto_wish_enabled": True,
     "auto_wish_time": "08:00",
     "send_via_whatsapp": True,
-    "send_via_push_notification": True,
+    "send_via_push_notification": False,
     "birthday_template_hi": DEFAULT_BIRTHDAY_TEMPLATE_HI,
     "birthday_template_en": DEFAULT_BIRTHDAY_TEMPLATE_EN,
     "anniversary_template_hi": DEFAULT_ANNIVERSARY_TEMPLATE_HI,

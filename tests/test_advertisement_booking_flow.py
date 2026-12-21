@@ -451,7 +451,7 @@ def test_test_bypass_booking_upload_approval_my_and_carousel_flow(
     assert by_id[ad2_id]["status"] == "REJECTED"
     assert by_id[ad2_id]["rejection_reason"] == "Low resolution banner"
 
-    # Notifications persisted for Member on approve + reject
+    # Non-payment ad decision notifications are not persisted (only payment/donation notifications are kept)
     with Session(db_sync_engine) as session:
         notifs = session.execute(
             select(Notification).where(
@@ -459,7 +459,7 @@ def test_test_bypass_booking_upload_approval_my_and_carousel_flow(
                 Notification.entity_id.in_([uuid.UUID(ad1_id), uuid.UUID(ad2_id)]),
             )
         ).scalars().all()
-        assert {n.notification_type for n in notifs} >= {"AD_APPROVED", "AD_REJECTED"}
+        assert notifs == []
 
     # Cleanup
     for aid in (ad1_id, ad2_id, ad_guest_id):

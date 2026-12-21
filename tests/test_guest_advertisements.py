@@ -375,7 +375,7 @@ def test_guest_submit_pay_verify_and_super_admin_approve_flow(
         assert my_ads.status_code == 200
         assert any(item["id"] == ad_id for item in my_ads.json()["data"])
 
-        # Verify Guest got a notification for approval
+        # Verify non-payment GUEST_AD_APPROVED notification is not created
         with Session(db_sync_engine) as session:
             notif = session.execute(
                 select(Notification).where(
@@ -384,7 +384,7 @@ def test_guest_submit_pay_verify_and_super_admin_approve_flow(
                     Notification.notification_type == "GUEST_AD_APPROVED",
                 )
             ).scalar_one_or_none()
-            assert notif is not None
+            assert notif is None
 
         # Cleanup uploaded R2 test images
         del_res = client.delete(f"/api/v1/advertisements/{ad_id}", headers=root_headers)

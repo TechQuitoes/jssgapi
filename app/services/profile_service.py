@@ -357,6 +357,11 @@ class ProfileService:
         self._apply_member_fields(member, values)
         await self._sync_family_fields(member, values)
         await self._sync_professional_fields(member, values)
+        from app.services.translate_service import auto_translate_entities
+
+        await auto_translate_entities(
+            [member, *(member.family_members or []), *(member.professional_info or [])]
+        )
         await self.session.flush()
 
     async def upload_photo(
