@@ -49,6 +49,7 @@ from app.schemas.advertisement import (
     AdvertisementCreate,
     AdvertisementManualPaymentRequest,
     AdvertisementOut,
+    AdvertisementPaymentLinkRequest,
     AdvertisementPaymentOrderResponse,
     AdvertisementPaymentVerifyRequest,
     AdvertisementRenewRequest,
@@ -1900,40 +1901,47 @@ async def renew_advertisement(
         subscription_months=body.subscription_months,
         requested_amount=body.amount,
         start_date=body.start_date,
+        payment_method=body.payment_method,
+        payment_status=body.payment_status,
         ip_address=request.client.host if request.client else None,
         user_agent=request.headers.get("user-agent"),
     )
 
+    is_immediate = payment_mode in ("TEST_BYPASS", "MANUAL")
     is_test_bypass = payment_mode == "TEST_BYPASS"
     resp = AdvertisementSubmitResponse(
         advertisement=AdvertisementOut.model_validate(ad),
         payment_mode=payment_mode,
-        payment_required=not is_test_bypass,
-        payment_status=("TEST_BYPASS" if is_test_bypass else "PENDING"),
+        payment_required=not is_immediate,
+        payment_status=(
+            (ad.payment_status or "PAID")
+            if payment_mode == "MANUAL"
+            else ("TEST_BYPASS" if is_test_bypass else "PENDING")
+        ),
         payment=order_payload,
         show_approval_popup=is_test_bypass and require_approval,
         popup_title=(
             ("Submitted for Approval" if require_approval else "Advertisement Renewed")
-            if is_test_bypass
+            if is_immediate
             else None
         ),
         popup_message=(
             (
                 "Payment successful / Sent to Super Admin for approval, will go live soon."
-                if require_approval
+                if (is_test_bypass and require_approval)
                 else "Your advertisement has been renewed and activated."
             )
-            if is_test_bypass
+            if is_immediate
             else None
         ),
     )
     msg = (
         (
             "Advertisement renewal submitted for Super Admin approval"
-            if require_approval
+            if (is_test_bypass and require_approval)
             else "Advertisement renewed successfully"
         )
-        if is_test_bypass
+        if is_immediate
         else "Renewal Razorpay order initiated"
     )
     return ok(msg, resp.model_dump(mode="json"))
@@ -2024,16 +2032,22 @@ async def create_ad_payment_link(
     advertisement_id: UUID,
     current_user: CurrentUser,
     db: DBSession,
+    body: AdvertisementPaymentLinkRequest | None = None,
 ):
     """Generate a mobile-friendly Razorpay payment link for the advertiser."""
     from app.integrations.razorpay import create_razorpay_payment_link
 
     repo = AdvertisementRepository(db)
     ad = await repo.get_by_id(advertisement_id)
-    if ad is None:
+    if ad is None or ad.is_deleted:
         raise NotFoundException("Advertisement", str(advertisement_id))
+    await assert_group_access(db, current_user, ad.group_id)
 
-    amount = Decimal(str(ad.amount or 0))
+    months_val = (body.subscription_months if body and body.subscription_months else None) or (
+        ad.subscription_months or 1
+    )
+    raw_amount = body.amount if body and body.amount is not None else ad.amount
+    amount = Decimal(str(raw_amount or 0)).quantize(Decimal("0.01"))
     if amount <= Decimal("0"):
         raise BadRequestException("Cannot generate payment link for 0 amount")
 
@@ -2045,7 +2059,7 @@ async def create_ad_payment_link(
 
     link_data = create_razorpay_payment_link(
         amount=amount,
-        description=f"JSSG Ad: {ad.title[:40]} ({ad.subscription_months or 1} mo)",
+        description=f"JSSG Ad: {ad.title[:40]} ({months_val} mo)",
         customer=customer_info,
         notes={
             "workflow": (

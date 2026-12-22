@@ -352,3 +352,172 @@ def test_user_renew_razorpay_mode_initiates_order_and_verifies_payment(api_clien
     assert ad.amount == Decimal("1500.00")
     assert ad.subscription_plan_id == plan.id
     assert ad.end_date > past
+
+
+def test_admin_razorpay_and_manual_renew_and_member_cannot_spoof_manual(api_client):
+    client, _db, state = api_client
+    now = datetime.now(UTC)
+    past = now - timedelta(days=4)
+    member = _make_user(RoleName.MEMBER.value)
+    admin = _make_user(RoleName.SUPER_ADMIN.value)
+    plan = _make_plan(target_role="ALL", duration_type="MONTHS", duration_value=3, price="9000.00")
+
+    def _assign_payment_id(obj):
+        if isinstance(obj, Payment) and obj.id is None:
+            obj.id = uuid.uuid4()
+
+    _db.add.side_effect = _assign_payment_id
+
+    # 1. Member trying to spoof payment_method="WAIVED" still goes through TEST_BYPASS -> PENDING_APPROVAL
+    state["user"] = member
+    ad_mem = _make_ad(
+        owner_id=member.id,
+        status=AdvertisementStatus.EXPIRED.value,
+        payment_status="PAID",
+        is_active=False,
+        end_date=past,
+    )
+    with (
+        patch("app.services.advertisement_service.AdvertisementRepository.get_by_id", new=AsyncMock(return_value=ad_mem)),
+        patch(
+            "app.services.advertisement_service.AdvertisementService.resolve_plan_for_booking",
+            new=AsyncMock(return_value=(plan, False)),
+        ),
+        patch(
+            "app.services.advertisement_service.AdvertisementService.get_config",
+            new=AsyncMock(return_value=AdvertisementConfigOut(payment_mode="TEST_BYPASS", require_approval=True)),
+        ),
+        patch("app.services.advertisement_service.AuditService.log", new=AsyncMock()),
+    ):
+        spoof_res = client.post(
+            f"/api/v1/advertisements/{ad_mem.id}/renew",
+            json={"subscription_months": 3, "payment_method": "WAIVED", "payment_status": "WAIVED"},
+        )
+    assert spoof_res.status_code == 200, spoof_res.text
+    assert ad_mem.status == AdvertisementStatus.PENDING_APPROVAL.value
+    assert ad_mem.payment_status == "TEST_BYPASS"
+    assert ad_mem.is_active is False
+
+    # 2. Super Admin "Pay Now" (payment_method="RAZORPAY") creates order & keeps ad EXPIRED until verified
+    state["user"] = admin
+    ad_adm = _make_ad(
+        owner_id=member.id,
+        status=AdvertisementStatus.APPROVED.value,
+        payment_status="PAID",
+        is_active=True,
+        end_date=past,
+    )
+    with (
+        patch("app.services.advertisement_service.AdvertisementRepository.get_by_id", new=AsyncMock(return_value=ad_adm)),
+        patch("app.services.advertisement_service.AdvertisementSubscriptionPlanRepository.get_by_id", new=AsyncMock(return_value=plan)),
+        patch(
+            "app.services.advertisement_service.AdvertisementService.get_config",
+            new=AsyncMock(return_value=AdvertisementConfigOut(payment_mode="TEST_BYPASS", require_approval=True)),
+        ),
+        patch(
+            "app.services.advertisement_service.create_razorpay_order",
+            return_value={"id": "order_admin_1", "amount": 900000, "currency": "INR", "status": "created"},
+        ),
+        patch("app.services.advertisement_service.AuditService.log", new=AsyncMock()),
+    ):
+        adm_rz = client.post(
+            f"/api/v1/advertisements/{ad_adm.id}/renew",
+            json={"plan_id": str(plan.id), "subscription_months": 3, "payment_method": "RAZORPAY"},
+        )
+    assert adm_rz.status_code == 200, adm_rz.text
+    assert adm_rz.json()["data"]["payment_required"] is True
+    assert adm_rz.json()["data"]["payment"]["razorpay_order_id"] == "order_admin_1"
+    # Cancelled / not paid yet -> ad stays at old expired end_date!
+    assert ad_adm.end_date == past
+
+    # 3. Payment Link endpoint accepts renewal amount override without mutating ad
+    with (
+        patch("app.services.advertisement_service.AdvertisementRepository.get_by_id", new=AsyncMock(return_value=ad_adm)),
+        patch(
+            "app.integrations.razorpay.create_razorpay_payment_link",
+            return_value={"id": "plink_123", "short_url": "https://rzp.io/i/plink_123"},
+        ) as mock_link,
+    ):
+        link_res = client.post(
+            f"/api/v1/advertisements/{ad_adm.id}/payment/link",
+            json={"amount": 9000, "subscription_months": 3},
+        )
+    assert link_res.status_code == 200, link_res.text
+    assert link_res.json()["data"]["short_url"] == "https://rzp.io/i/plink_123"
+    assert float(link_res.json()["data"]["amount"]) == 9000.0
+    assert mock_link.call_args.kwargs["amount"] == Decimal("9000.00")
+    assert ad_adm.end_date == past
+
+
+def test_renew_applies_even_if_order_paid_webhook_already_marked_payment_success(api_client):
+    """If Razorpay order.paid webhook sets payment.status=SUCCESS before complete_ad_payment runs,
+    renewal must STILL be applied (not skipped by ad.payment_status=='PAID' from previous cycle)."""
+    client, _db, state = api_client
+    owner = _make_user(RoleName.MEMBER.value)
+    state["user"] = owner
+    past = datetime.now(UTC) - timedelta(days=5)
+    old_payment_id = uuid.uuid4()
+    ad = _make_ad(
+        owner_id=owner.id,
+        status=AdvertisementStatus.APPROVED.value,
+        payment_status="PAID",
+        is_active=True,
+        end_date=past,
+    )
+    ad.payment_id = old_payment_id
+
+    plan_id = uuid.uuid4()
+    new_end = datetime.now(UTC) + timedelta(days=30)
+    renewal_payment = Payment(
+        id=uuid.uuid4(),
+        order_id="order_webhook_race_1",
+        amount=Decimal("1.00"),
+        currency="INR",
+        status=PaymentStatus.SUCCESS.value,  # Simulate _handle_order_paid setting SUCCESS early
+        provider="RAZORPAY",
+        workflow="ADVERTISEMENT_SUBSCRIPTION",
+        provider_metadata=json.dumps({
+            "action": "renew",
+            "advertisement_id": str(ad.id),
+            "renewal": {
+                "plan_id": str(plan_id),
+                "is_guest_plan": False,
+                "plan_label": "1 Month",
+                "months": 1,
+                "amount": "1.00",
+                "currency": "INR",
+                "start_date": datetime.now(UTC).isoformat(),
+                "end_date": new_end.isoformat(),
+                "require_approval": True,
+            },
+        }),
+    )
+
+    with (
+        patch("app.services.advertisement_service.AdvertisementRepository.get_by_id", new=AsyncMock(return_value=ad)),
+        patch("app.services.advertisement_service.PaymentRepository.get_by_order_id", new=AsyncMock(return_value=renewal_payment)),
+        patch("app.services.advertisement_service.verify_razorpay_payment_signature", return_value=True),
+        patch("app.services.advertisement_service.PaymentTransactionRepository.get_by_razorpay_payment_id", new=AsyncMock(return_value=None)),
+        patch("app.services.advertisement_service.PaymentTransactionRepository.create_for_payment", new=AsyncMock()),
+        patch("app.services.advertisement_service.AuditService.log", new=AsyncMock()),
+        patch("app.services.advertisement_service.ReceiptService.get_or_create_receipt", new=AsyncMock(return_value=SimpleNamespace(download_url="https://example.com/r.pdf", receipt_number="REC-2"))),
+    ):
+        res = client.post(
+            f"/api/v1/advertisements/{ad.id}/payment/verify",
+            json={
+                "razorpay_order_id": "order_webhook_race_1",
+                "razorpay_payment_id": "pay_webhook_race_1",
+                "razorpay_signature": "sig_ok",
+            },
+        )
+
+    assert res.status_code == 200, res.text
+    data = res.json()["data"]
+    assert data["show_approval_popup"] is True
+    assert ad.status == AdvertisementStatus.PENDING_APPROVAL.value
+    assert ad.is_active is False
+    assert ad.payment_id == renewal_payment.id
+    assert ad.end_date > past
+    assert json.loads(renewal_payment.provider_metadata)["renewal_applied"] is True
+
+

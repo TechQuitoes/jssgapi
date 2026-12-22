@@ -284,6 +284,13 @@ class AdvertisementPaymentVerifyRequest(BaseModel):
     razorpay_signature: str
 
 
+class AdvertisementPaymentLinkRequest(BaseModel):
+    """Optional overrides when generating a payment link for an ad or renewal."""
+
+    amount: Decimal | float | None = Field(default=None, gt=0)
+    subscription_months: int | None = Field(default=None, ge=1)
+
+
 class AdvertisementManualPaymentRequest(BaseModel):
     """Payload to record an offline payment (Cash/Cheque/Bank/UPI) or Waive payment."""
 

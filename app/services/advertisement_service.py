@@ -1455,6 +1455,8 @@ class AdvertisementService:
         already_paid = (
             (ad.payment_status or "").upper() == "PAID"
             and payment.status == PaymentStatus.SUCCESS.value
+            and ad.payment_id == payment.id
+            and (not is_renewal or bool(meta.get("renewal_applied")))
         )
 
         if not already_paid:
@@ -1466,6 +1468,8 @@ class AdvertisementService:
                 meta["payment_method"] = payment_method
             if gateway_response:
                 meta["razorpay_payment"] = gateway_response
+            if is_renewal:
+                meta["renewal_applied"] = True
             meta["advertisement_id"] = str(ad.id)
             meta["person_name"] = ad.person_name
             meta["mobile_number"] = ad.mobile_number
@@ -2270,6 +2274,8 @@ class AdvertisementService:
         subscription_months: int | None = None,
         requested_amount: Decimal | float | None = None,
         start_date: str | datetime | date | None = None,
+        payment_method: str | None = None,
+        payment_status: str | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> tuple[Advertisement, GuestAdOrderPayload | None, str, bool]:
@@ -2280,10 +2286,17 @@ class AdvertisementService:
 
         caller_role = resolve_role_name(current_user.role.name) if current_user.role else None
         is_owner = ad.advertiser_id == current_user.id
-        if caller_role is RoleName.SUPER_ADMIN or is_owner:
-            pass
+        is_admin_actor = False
+        if caller_role is RoleName.SUPER_ADMIN:
+            is_admin_actor = True
         elif caller_role is RoleName.GROUP_ADMIN:
-            await assert_group_access(self.session, current_user, ad.group_id)
+            if ad.group_id is not None:
+                await assert_group_access(self.session, current_user, ad.group_id)
+                is_admin_actor = True
+            elif not is_owner:
+                raise ForbiddenException("Operation is limited to your own group")
+        elif is_owner:
+            pass
         else:
             raise ForbiddenException("You can only renew your own advertisements.")
 
@@ -2325,8 +2338,60 @@ class AdvertisementService:
                 "INVALID_PLAN_PRICE",
             )
 
+        method_upper = (payment_method or "").strip().upper()
+        req_pay_status = (payment_status or "").strip().upper()
+        is_admin_manual = is_admin_actor and (
+            method_upper in ("CASH", "CHEQUE", "BANK_TRANSFER", "UPI", "WAIVED")
+            or req_pay_status == "WAIVED"
+        )
+        force_razorpay = is_admin_actor and method_upper == "RAZORPAY"
+
+        if is_admin_manual:
+            await self._cancel_pending_payments_for_ad(ad)
+            is_waived = method_upper == "WAIVED" or req_pay_status == "WAIVED"
+            ad.subscription_months = int(plan.months)
+            ad.subscription_plan_id = None if is_guest_plan else plan.id
+            ad.guest_plan_id = plan.id if is_guest_plan else None
+            ad.guest_plan_label = plan.label
+            ad.amount = plan_price
+            ad.currency = plan.currency or "INR"
+            ad.start_date = start_dt
+            ad.end_date = end_dt
+            ad.subscription_start_date = start_dt
+            ad.subscription_expiry_date = end_dt
+            ad.purchased_at = now_dt
+            ad.submitted_at = now_dt
+            ad.payment_mode = "MANUAL"
+            ad.payment_status = "WAIVED" if is_waived else "PAID"
+            ad.rejection_reason = None
+            ad.status = AdvertisementStatus.APPROVED.value
+            ad.is_active = True
+            ad.approved_by = current_user.id
+            ad.approved_at = now_dt
+
+            await AuditService(self.session).log(
+                AuditAction.ADVERTISEMENT_UPDATE,
+                user_id=current_user.id,
+                entity_type="advertisement",
+                entity_id=ad.id,
+                details={
+                    "action": "renew",
+                    "payment_mode": "MANUAL",
+                    "payment_method": method_upper or "MANUAL",
+                    "plan_id": str(plan.id),
+                    "plan_label": plan.label,
+                    "months": int(plan.months),
+                    "amount": str(plan_price),
+                },
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            await self.session.flush()
+            await self.session.refresh(ad)
+            return ad, None, "MANUAL", False
+
         config = await self.get_config()
-        if config.payment_mode == "TEST_BYPASS":
+        if config.payment_mode == "TEST_BYPASS" and not force_razorpay:
             await self._cancel_pending_payments_for_ad(ad)
             ad.subscription_months = int(plan.months)
             ad.subscription_plan_id = None if is_guest_plan else plan.id
@@ -2378,6 +2443,9 @@ class AdvertisementService:
             return ad, None, "TEST_BYPASS", config.require_approval
 
         # RAZORPAY mode: create Razorpay order and store renewal details until verified
+        require_approval_after_pay = (
+            False if (force_razorpay and caller_role is RoleName.SUPER_ADMIN) else bool(config.require_approval)
+        )
         renewal_meta = {
             "plan_id": str(plan.id),
             "is_guest_plan": is_guest_plan,
@@ -2387,7 +2455,7 @@ class AdvertisementService:
             "currency": plan.currency or "INR",
             "start_date": start_dt.isoformat(),
             "end_date": end_dt.isoformat(),
-            "require_approval": bool(config.require_approval),
+            "require_approval": require_approval_after_pay,
         }
         rzp_order, payment = self._create_razorpay_order_for_ad(
             ad,
@@ -2417,4 +2485,4 @@ class AdvertisementService:
         )
         await self.session.flush()
         await self.session.refresh(ad)
-        return ad, order_payload, "RAZORPAY", config.require_approval
+        return ad, order_payload, "RAZORPAY", require_approval_after_pay
