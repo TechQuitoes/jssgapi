@@ -585,6 +585,24 @@ async def list_my_advertisements(
     return paginated("My advertisements fetched successfully", items, pagination)
 
 
+@router.delete("/my/{advertisement_id}", dependencies=[SUBMIT])
+async def delete_my_draft_advertisement(
+    advertisement_id: UUID,
+    request: Request,
+    current_user: CurrentUser,
+    db: DBSession,
+):
+    """Cancel and delete the logged-in user's own unpaid draft advertisement."""
+    await AdvertisementService(db).cancel_or_delete_advertisement(
+        advertisement_id,
+        current_user=current_user,
+        draft_only=True,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
+    return ok("Draft advertisement deleted successfully")
+
+
 # ── Standalone Image Upload & Unified Booking Submission ───────────────
 
 
@@ -1815,91 +1833,110 @@ async def update_advertisement(
     return ok("Advertisement updated successfully", AdvertisementOut.model_validate(ad))
 
 
-@router.delete("/{advertisement_id}", dependencies=[CREATE])
+@router.delete("/{advertisement_id}", dependencies=[SUBMIT])
 async def delete_advertisement(
-    advertisement_id: UUID, current_user: CurrentUser, db: DBSession
+    advertisement_id: UUID,
+    request: Request,
+    current_user: CurrentUser,
+    db: DBSession,
 ):
-    repo = AdvertisementRepository(db)
-    ad = await repo.get_by_id(advertisement_id)
-    if ad is None:
-        raise NotFoundException("Advertisement", str(advertisement_id))
-    await assert_group_access(db, current_user, ad.group_id)
-
-    await AdvertisementService(db).delete_all_for_ad(ad)
-    await repo.delete(ad)
-    await AuditService(db).log(
-        AuditAction.ADVERTISEMENT_DELETE,
-        user_id=current_user.id,
-        entity_type="advertisement",
-        entity_id=ad.id,
+    """Delete an ad (Admin) or cancel/delete the owner's own unpaid DRAFT + PENDING ad."""
+    await AdvertisementService(db).cancel_or_delete_advertisement(
+        advertisement_id,
+        current_user=current_user,
+        draft_only=False,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
     )
-    await db.flush()
     return ok("Advertisement deleted successfully")
+
+
+@router.post("/{advertisement_id}/cancel", dependencies=[SUBMIT])
+async def cancel_draft_advertisement(
+    advertisement_id: UUID,
+    request: Request,
+    current_user: CurrentUser,
+    db: DBSession,
+):
+    """Cancel and delete an unpaid DRAFT advertisement owned by the caller."""
+    await AdvertisementService(db).cancel_or_delete_advertisement(
+        advertisement_id,
+        current_user=current_user,
+        draft_only=True,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+    )
+    return ok("Draft advertisement deleted successfully")
 
 
 # ── Advertisement Renewal & Payment Endpoints ─────────────────────────
 
 
-@router.post("/{advertisement_id}/renew", dependencies=[CREATE])
+@router.post("/{advertisement_id}/renew", dependencies=[SUBMIT])
 async def renew_advertisement(
     advertisement_id: UUID,
     body: AdvertisementRenewRequest,
+    request: Request,
     current_user: CurrentUser,
     db: DBSession,
 ):
-    """Renew an advertisement subscription with a new period and auto-calculated end date."""
-    repo = AdvertisementRepository(db)
-    ad = await repo.get_by_id(advertisement_id)
-    if ad is None:
-        raise NotFoundException("Advertisement", str(advertisement_id))
-    await assert_group_access(db, current_user, ad.group_id)
+    """Renew an expired advertisement for the owner (respects payment_mode & plan_id).
 
-    plan = await AdvertisementService(db).resolve_plan(body.subscription_months)
-    now_dt = _now()
-
-    start_dt = _to_utc_datetime(body.start_date)
-    if not start_dt:
-        if ad.end_date and ad.end_date > now_dt:
-            start_dt = ad.end_date
-        else:
-            start_dt = now_dt
-
-    end_dt = _to_utc_datetime(body.end_date)
-    if not end_dt:
-        end_dt = _add_months(start_dt, plan.months)
-
-    ad.subscription_months = plan.months
-    ad.subscription_plan_id = plan.id
-    ad.guest_plan_label = plan.label
-    ad.amount = plan.price
-    ad.currency = plan.currency
-    ad.start_date = start_dt
-    ad.end_date = end_dt
-    ad.subscription_start_date = start_dt
-    ad.subscription_expiry_date = end_dt
-    ad.status = AdvertisementStatus.APPROVED.value
-    ad.is_active = True
-    ad.payment_status = body.payment_status or "PAID"
-    ad.rejection_reason = None
-    ad.purchased_at = now_dt
-
-    await db.flush()
-    await db.refresh(ad)
-
-    await AuditService(db).log(
-        AuditAction.ADVERTISEMENT_UPDATE,
-        user_id=current_user.id,
-        entity_type="advertisement",
-        entity_id=ad.id,
-        details={
-            "action": "renew",
-            "months": plan.months,
-            "amount": float(plan.price),
-        },
+    - Only expired ads (``status == EXPIRED`` or ``status == APPROVED`` with ``end_date < now``)
+      are eligible; ``REJECTED``, ``DRAFT``, ``PENDING_APPROVAL``, and active ads are rejected.
+    - In ``TEST_BYPASS`` mode, applies the selected plan immediately and routes to
+      ``PENDING_APPROVAL`` (when ``require_approval=true``) or ``APPROVED``.
+    - In ``RAZORPAY`` mode, initiates a Razorpay order to be verified via
+      ``POST /api/v1/advertisements/{advertisement_id}/payment/verify``.
+    """
+    ad, order_payload, payment_mode, require_approval = await AdvertisementService(
+        db
+    ).renew_advertisement(
+        advertisement_id,
+        current_user=current_user,
+        plan_id=body.plan_id,
+        subscription_plan_id=body.subscription_plan_id,
+        guest_plan_id=body.guest_plan_id,
+        subscription_months=body.subscription_months,
+        requested_amount=body.amount,
+        start_date=body.start_date,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
     )
-    return ok(
-        "Advertisement renewed successfully", AdvertisementOut.model_validate(ad)
+
+    is_test_bypass = payment_mode == "TEST_BYPASS"
+    resp = AdvertisementSubmitResponse(
+        advertisement=AdvertisementOut.model_validate(ad),
+        payment_mode=payment_mode,
+        payment_required=not is_test_bypass,
+        payment_status=("TEST_BYPASS" if is_test_bypass else "PENDING"),
+        payment=order_payload,
+        show_approval_popup=is_test_bypass and require_approval,
+        popup_title=(
+            ("Submitted for Approval" if require_approval else "Advertisement Renewed")
+            if is_test_bypass
+            else None
+        ),
+        popup_message=(
+            (
+                "Payment successful / Sent to Super Admin for approval, will go live soon."
+                if require_approval
+                else "Your advertisement has been renewed and activated."
+            )
+            if is_test_bypass
+            else None
+        ),
     )
+    msg = (
+        (
+            "Advertisement renewal submitted for Super Admin approval"
+            if require_approval
+            else "Advertisement renewed successfully"
+        )
+        if is_test_bypass
+        else "Renewal Razorpay order initiated"
+    )
+    return ok(msg, resp.model_dump(mode="json"))
 
 
 @router.post("/{advertisement_id}/payment/order", dependencies=[SUBMIT])

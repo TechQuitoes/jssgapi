@@ -244,15 +244,21 @@ class AdvertisementImageUploadOut(BaseModel):
 
 
 class AdvertisementRenewRequest(BaseModel):
-    """Payload to renew an advertisement for a new subscription period."""
+    """Payload to renew an expired advertisement for a new subscription period."""
 
-    subscription_months: int = Field(
-        ge=1, description="Number of months for renewed subscription"
+    plan_id: UUID | None = None
+    subscription_plan_id: UUID | None = None
+    guest_plan_id: UUID | None = None
+    subscription_months: int | None = Field(
+        default=None,
+        ge=1,
+        description="Fallback number of months when plan_id is omitted",
     )
-    start_date: datetime | date | None = None
-    end_date: datetime | date | None = None
-    payment_method: str = "ONLINE"
-    payment_status: str = "PAID"
+    amount: Decimal | float | None = None
+    start_date: datetime | date | str | None = None
+    end_date: datetime | date | str | None = None
+    payment_method: str | None = None
+    payment_status: str | None = None
     transaction_id: str | None = None
 
 

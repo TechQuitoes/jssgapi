@@ -588,3 +588,341 @@ def test_razorpay_mode_blocks_test_bypass_and_gates_approval(client, seed_roles_
             headers=root_h,
             json={"payment_mode": "TEST_BYPASS"},
         )
+
+
+def test_owner_delete_unpaid_draft_and_block_non_draft(
+    client, seed_roles_world, db_sync_engine
+):
+    from app.core.constants import PaymentStatus
+    from app.models.advertisement import Advertisement
+    from app.models.payment import Payment
+
+    root_h = _auth(seed_roles_world["root_token"])
+    member_h = _auth(seed_roles_world["member_token"])
+    guest_h = _auth(seed_roles_world["guest_token"])
+
+    client.put(
+        "/api/v1/advertisements/config",
+        headers=root_h,
+        json={"payment_mode": "RAZORPAY"},
+    )
+
+    draft_id: str | None = None
+    paid_ad_id: str | None = None
+    try:
+        order_id = f"order_draft_{uuid.uuid4().hex[:10]}"
+        with patch("app.services.advertisement_service.create_razorpay_order") as mock_order:
+            mock_order.return_value = {
+                "id": order_id,
+                "amount": 200000,
+                "currency": "INR",
+                "status": "created",
+            }
+            res = client.post(
+                "/api/v1/advertisements/submit",
+                headers=member_h,
+                json={
+                    "title": "Draft To Cancel",
+                    "person_name": "Member Draft",
+                    "mobile_number": "9876543210",
+                    "subscription_months": 1,
+                    "cover_image_url": "https://example.com/c.png",
+                },
+            )
+        assert res.status_code == 201, res.text
+        draft_id = res.json()["data"]["advertisement"]["id"]
+
+        # Another non-admin user cannot delete someone else's draft
+        other_del = client.delete(
+            f"/api/v1/advertisements/{draft_id}", headers=guest_h
+        )
+        assert other_del.status_code == 403
+
+        # Owner deletes unpaid DRAFT + PENDING ad via DELETE /{id}
+        del_res = client.delete(
+            f"/api/v1/advertisements/{draft_id}", headers=member_h
+        )
+        assert del_res.status_code == 200, del_res.text
+
+        # Deleted draft no longer appears in /my
+        my_ids = {
+            item["id"]
+            for item in client.get("/api/v1/advertisements/my", headers=member_h).json()[
+                "data"
+            ]
+        }
+        assert draft_id not in my_ids
+
+        # Linked pending Payment is marked CANCELLED
+        with Session(db_sync_engine) as session:
+            ad_row = session.get(Advertisement, uuid.UUID(draft_id))
+            assert ad_row is not None and ad_row.is_deleted is True
+            pay_row = session.execute(
+                select(Payment).where(Payment.order_id == order_id)
+            ).scalar_one()
+            assert pay_row.status == PaymentStatus.CANCELLED.value
+        draft_id = None
+
+        # Paid / PENDING_APPROVAL ad CANNOT be deleted by owner
+        client.put(
+            "/api/v1/advertisements/config",
+            headers=root_h,
+            json={"payment_mode": "TEST_BYPASS"},
+        )
+        sub_paid = client.post(
+            "/api/v1/advertisements/submit",
+            headers=member_h,
+            json={
+                "title": "Non-Draft Ad",
+                "person_name": "Member User",
+                "mobile_number": "9876543210",
+                "subscription_months": 1,
+                "cover_image_url": "https://example.com/c.png",
+            },
+        )
+        assert sub_paid.status_code == 201, sub_paid.text
+        paid_ad_id = sub_paid.json()["data"]["advertisement"]["id"]
+
+        blocked_del = client.delete(
+            f"/api/v1/advertisements/{paid_ad_id}", headers=member_h
+        )
+        assert blocked_del.status_code == 400
+        assert blocked_del.json()["error_code"] == "ONLY_UNPAID_DRAFT_DELETABLE"
+
+        blocked_my_del = client.delete(
+            f"/api/v1/advertisements/my/{paid_ad_id}", headers=member_h
+        )
+        assert blocked_my_del.status_code == 400
+    finally:
+        if draft_id:
+            client.delete(f"/api/v1/advertisements/{draft_id}", headers=root_h)
+        if paid_ad_id:
+            client.delete(f"/api/v1/advertisements/{paid_ad_id}", headers=root_h)
+        client.put(
+            "/api/v1/advertisements/config",
+            headers=root_h,
+            json={"payment_mode": "TEST_BYPASS"},
+        )
+
+
+def test_user_facing_advertisement_renewal_flow(
+    client, seed_roles_world, db_sync_engine
+):
+    from app.models.advertisement import Advertisement
+
+    root_h = _auth(seed_roles_world["root_token"])
+    member_h = _auth(seed_roles_world["member_token"])
+    guest_h = _auth(seed_roles_world["guest_token"])
+
+    client.put(
+        "/api/v1/advertisements/config",
+        headers=root_h,
+        json={"payment_mode": "TEST_BYPASS", "require_approval": True},
+    )
+
+    days_plan = client.post(
+        "/api/v1/advertisements/plans",
+        headers=root_h,
+        json={
+            "target_role": "MEMBER",
+            "label": "10 Days Renew Plan",
+            "duration_type": "DAYS",
+            "duration_value": 10,
+            "price": 650.0,
+            "is_active": True,
+        },
+    )
+    assert days_plan.status_code == 201, days_plan.text
+    days_plan_id = days_plan.json()["data"]["id"]
+
+    ad_id: str | None = None
+    rej_id: str | None = None
+    try:
+        # 1. Create and approve an ad, then backdate it so it is expired
+        sub = client.post(
+            "/api/v1/advertisements/submit",
+            headers=member_h,
+            json={
+                "title": "Renewable Jewellery Banner",
+                "person_name": "Member Owner",
+                "mobile_number": "9876543210",
+                "plan_id": days_plan_id,
+                "cover_image_url": "https://example.com/c.png",
+            },
+        )
+        assert sub.status_code == 201, sub.text
+        ad_id = sub.json()["data"]["advertisement"]["id"]
+
+        # Cannot renew while PENDING_APPROVAL
+        assert (
+            client.post(
+                f"/api/v1/advertisements/{ad_id}/renew",
+                headers=member_h,
+                json={"plan_id": days_plan_id},
+            ).status_code
+            == 400
+        )
+
+        # Approve (active) -> still cannot renew while active & unexpired
+        assert (
+            client.post(
+                f"/api/v1/advertisements/{ad_id}/approve",
+                headers=root_h,
+                json={"approve": True},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                f"/api/v1/advertisements/{ad_id}/renew",
+                headers=member_h,
+                json={"plan_id": days_plan_id},
+            ).status_code
+            == 400
+        )
+
+        # Also verify REJECTED ad cannot be renewed
+        sub_rej = client.post(
+            "/api/v1/advertisements/submit",
+            headers=member_h,
+            json={
+                "title": "Rejected Banner",
+                "person_name": "Member Owner",
+                "mobile_number": "9876543210",
+                "plan_id": days_plan_id,
+                "cover_image_url": "https://example.com/c.png",
+            },
+        )
+        rej_id = sub_rej.json()["data"]["advertisement"]["id"]
+        client.post(
+            f"/api/v1/advertisements/{rej_id}/approve",
+            headers=root_h,
+            json={"approve": False, "rejection_reason": "Policy"},
+        )
+        rej_renew = client.post(
+            f"/api/v1/advertisements/{rej_id}/renew",
+            headers=member_h,
+            json={"plan_id": days_plan_id},
+        )
+        assert rej_renew.status_code == 400
+        assert rej_renew.json()["error_code"] == "AD_NOT_EXPIRED"
+
+        # Mark ad_id expired by setting end_date in the past
+        from datetime import UTC
+
+        past_dt = datetime.now(UTC) - timedelta(days=2)
+        with Session(db_sync_engine) as session:
+            ad_row = session.get(Advertisement, uuid.UUID(ad_id))
+            ad_row.end_date = past_dt
+            ad_row.subscription_expiry_date = past_dt
+            session.commit()
+
+        # Non-owner cannot renew
+        assert (
+            client.post(
+                f"/api/v1/advertisements/{ad_id}/renew",
+                headers=guest_h,
+                json={"plan_id": days_plan_id},
+            ).status_code
+            == 403
+        )
+
+        # 2. Owner renews in TEST_BYPASS mode -> goes to PENDING_APPROVAL
+        renew_tb = client.post(
+            f"/api/v1/advertisements/{ad_id}/renew",
+            headers=member_h,
+            json={"plan_id": days_plan_id},
+        )
+        assert renew_tb.status_code == 200, renew_tb.text
+        tb_data = renew_tb.json()["data"]
+        assert tb_data["payment_mode"] == "TEST_BYPASS"
+        assert tb_data["payment_required"] is False
+        assert tb_data["show_approval_popup"] is True
+        assert tb_data["advertisement"]["status"] == AdvertisementStatus.PENDING_APPROVAL.value
+        assert tb_data["advertisement"]["is_active"] is False
+
+        # Re-approve & expire again for RAZORPAY renewal test
+        client.post(
+            f"/api/v1/advertisements/{ad_id}/approve",
+            headers=root_h,
+            json={"approve": True},
+        )
+        with Session(db_sync_engine) as session:
+            ad_row = session.get(Advertisement, uuid.UUID(ad_id))
+            ad_row.end_date = past_dt
+            ad_row.subscription_expiry_date = past_dt
+            session.commit()
+
+        # 3. Owner renews in RAZORPAY mode -> initiates order, waits for verify
+        client.put(
+            "/api/v1/advertisements/config",
+            headers=root_h,
+            json={"payment_mode": "RAZORPAY", "require_approval": True},
+        )
+        order_id = f"order_ren_{uuid.uuid4().hex[:10]}"
+        pay_id = f"pay_ren_{uuid.uuid4().hex[:10]}"
+        with patch("app.services.advertisement_service.create_razorpay_order") as mock_order:
+            mock_order.return_value = {
+                "id": order_id,
+                "amount": 65000,
+                "currency": "INR",
+                "status": "created",
+            }
+            renew_rz = client.post(
+                f"/api/v1/advertisements/{ad_id}/renew",
+                headers=member_h,
+                json={"plan_id": days_plan_id, "payment_status": "PAID"},
+            )
+        assert renew_rz.status_code == 200, renew_rz.text
+        rz_data = renew_rz.json()["data"]
+        assert rz_data["payment_mode"] == "RAZORPAY"
+        assert rz_data["payment_required"] is True
+        assert rz_data["payment_status"] == "PENDING"
+        assert rz_data["payment"]["razorpay_order_id"] == order_id
+        assert rz_data["payment"]["amount_in_paise"] == 65000
+
+        # Verify payment -> applies renewed dates & moves to PENDING_APPROVAL
+        with (
+            patch(
+                "app.services.advertisement_service.verify_razorpay_payment_signature",
+                return_value=True,
+            ),
+            patch(
+                "app.services.advertisement_service.fetch_razorpay_payment",
+                return_value={
+                    "id": pay_id,
+                    "order_id": order_id,
+                    "status": "captured",
+                    "amount": 65000,
+                    "currency": "INR",
+                    "method": "upi",
+                },
+            ),
+        ):
+            ver = client.post(
+                f"/api/v1/advertisements/{ad_id}/payment/verify",
+                headers=member_h,
+                json={
+                    "razorpay_order_id": order_id,
+                    "razorpay_payment_id": pay_id,
+                    "razorpay_signature": "sig_ok",
+                },
+            )
+        assert ver.status_code == 200, ver.text
+        v_data = ver.json()["data"]
+        assert v_data["payment_status"] == "PAID"
+        assert v_data["show_approval_popup"] is True
+        assert v_data["advertisement"]["status"] == AdvertisementStatus.PENDING_APPROVAL.value
+        assert v_data["advertisement"]["is_active"] is False
+        assert float(v_data["advertisement"]["amount"]) == 650.0
+    finally:
+        if ad_id:
+            client.delete(f"/api/v1/advertisements/{ad_id}", headers=root_h)
+        if rej_id:
+            client.delete(f"/api/v1/advertisements/{rej_id}", headers=root_h)
+        client.delete(f"/api/v1/advertisements/plans/{days_plan_id}", headers=root_h)
+        client.put(
+            "/api/v1/advertisements/config",
+            headers=root_h,
+            json={"payment_mode": "TEST_BYPASS", "require_approval": True},
+        )

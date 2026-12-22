@@ -25,6 +25,7 @@ from app.core.exceptions import (
     ForbiddenException,
     NotFoundException,
 )
+from app.core.scope import assert_group_access, get_admin_scope
 from app.integrations.razorpay import (
     create_razorpay_order,
     fetch_razorpay_payment,
@@ -963,6 +964,8 @@ class AdvertisementService:
         *,
         amount: Decimal,
         user_id: uuid.UUID,
+        extra_meta: dict[str, Any] | None = None,
+        plan_label_override: str | None = None,
     ) -> tuple[dict, Payment]:
         workflow = self._workflow_for_ad(ad)
         prefix = "gad" if workflow == PaymentWorkflow.GUEST_ADVERTISEMENT.value else "ad"
@@ -983,7 +986,7 @@ class AdvertisementService:
             receipt=receipt_ref,
             notes=notes,
         )
-        meta = {
+        meta: dict[str, Any] = {
             "workflow": workflow,
             "advertisement_id": str(ad.id),
             "title": ad.title,
@@ -991,8 +994,10 @@ class AdvertisementService:
             "mobile_number": ad.mobile_number,
             "user_id": str(user_id),
             "advertiser_type": ad.advertiser_type,
-            "plan_label": ad.plan_label,
+            "plan_label": plan_label_override or ad.plan_label,
         }
+        if extra_meta:
+            meta.update(extra_meta)
         payment = Payment(
             member_id=None,
             group_id=ad.group_id,
@@ -1373,6 +1378,59 @@ class AdvertisementService:
             advertisement_id, current_user=current_user, guest_only=True
         )
 
+    @staticmethod
+    def _parse_payment_meta(payment: Payment) -> dict[str, Any]:
+        if not payment.provider_metadata:
+            return {}
+        try:
+            if isinstance(payment.provider_metadata, str):
+                parsed = json.loads(payment.provider_metadata)
+                return parsed if isinstance(parsed, dict) else {}
+            if isinstance(payment.provider_metadata, dict):
+                return dict(payment.provider_metadata)
+        except Exception:
+            pass
+        return {}
+
+    @staticmethod
+    def _apply_renewal_payload(
+        ad: Advertisement,
+        renewal: dict[str, Any],
+        *,
+        now_dt: datetime,
+        actor_user_id: uuid.UUID | None,
+    ) -> None:
+        start_dt = parse_end_datetime(renewal.get("start_date")) or now_dt
+        end_dt = parse_end_datetime(renewal.get("end_date")) or start_dt
+        plan_uuid = uuid.UUID(str(renewal["plan_id"]))
+        is_guest_plan = bool(renewal.get("is_guest_plan"))
+
+        ad.subscription_months = int(renewal.get("months") or 1)
+        ad.subscription_plan_id = None if is_guest_plan else plan_uuid
+        ad.guest_plan_id = plan_uuid if is_guest_plan else None
+        ad.guest_plan_label = renewal.get("plan_label") or ad.guest_plan_label
+        ad.amount = Decimal(str(renewal["amount"])).quantize(Decimal("0.01"))
+        ad.currency = str(renewal.get("currency") or ad.currency or "INR")
+        ad.start_date = start_dt
+        ad.end_date = end_dt
+        ad.subscription_start_date = start_dt
+        ad.subscription_expiry_date = end_dt
+        ad.purchased_at = now_dt
+        ad.submitted_at = now_dt
+        ad.rejection_reason = None
+
+        require_approval = bool(renewal.get("require_approval", True))
+        if require_approval:
+            ad.status = AdvertisementStatus.PENDING_APPROVAL.value
+            ad.is_active = False
+            ad.approved_by = None
+            ad.approved_at = None
+        else:
+            ad.status = AdvertisementStatus.APPROVED.value
+            ad.is_active = True
+            ad.approved_by = actor_user_id
+            ad.approved_at = now_dt
+
     async def complete_ad_payment(
         self,
         *,
@@ -1386,10 +1444,14 @@ class AdvertisementService:
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> tuple[Advertisement, str | None]:
-        """Idempotently mark Ad payment as PAID and move DRAFT ad into PENDING_APPROVAL."""
+        """Idempotently mark Ad payment as PAID and move DRAFT/renewed ad into PENDING_APPROVAL."""
         now_dt = _now_utc()
         is_guest = (ad.advertiser_type or "").upper() == RoleName.GUEST.value
         workflow = self._workflow_for_ad(ad)
+        meta = self._parse_payment_meta(payment)
+        is_renewal = meta.get("action") == "renew" and isinstance(
+            meta.get("renewal"), dict
+        )
         already_paid = (
             (ad.payment_status or "").upper() == "PAID"
             and payment.status == PaymentStatus.SUCCESS.value
@@ -1400,14 +1462,6 @@ class AdvertisementService:
             payment.provider_reference = razorpay_payment_id
             payment.paid_at = payment.paid_at or now_dt
 
-            try:
-                meta = (
-                    json.loads(payment.provider_metadata)
-                    if isinstance(payment.provider_metadata, str)
-                    else dict(payment.provider_metadata or {})
-                )
-            except Exception:
-                meta = {}
             if payment_method:
                 meta["payment_method"] = payment_method
             if gateway_response:
@@ -1445,12 +1499,21 @@ class AdvertisementService:
             ad.payment_id = payment.id
             ad.payment_status = "PAID"
             ad.payment_mode = "RAZORPAY"
-            ad.purchased_at = ad.purchased_at or now_dt
-            ad.submitted_at = ad.submitted_at or now_dt
-            # CRITICAL: Submitted ad stays PENDING_APPROVAL & inactive until Super Admin approves.
-            if ad.status != AdvertisementStatus.APPROVED.value:
-                ad.status = AdvertisementStatus.PENDING_APPROVAL.value
-                ad.is_active = False
+
+            if is_renewal:
+                self._apply_renewal_payload(
+                    ad,
+                    meta["renewal"],
+                    now_dt=now_dt,
+                    actor_user_id=actor_user_id,
+                )
+            else:
+                ad.purchased_at = ad.purchased_at or now_dt
+                ad.submitted_at = ad.submitted_at or now_dt
+                # CRITICAL: Submitted ad stays PENDING_APPROVAL & inactive until Super Admin approves.
+                if ad.status != AdvertisementStatus.APPROVED.value:
+                    ad.status = AdvertisementStatus.PENDING_APPROVAL.value
+                    ad.is_active = False
 
             await AuditService(self.session).log(
                 AuditAction.PAYMENT_VERIFY,
@@ -1459,6 +1522,7 @@ class AdvertisementService:
                 entity_id=ad.id,
                 details={
                     "workflow": workflow,
+                    "action": "renew" if is_renewal else "submit",
                     "razorpay_order_id": razorpay_order_id,
                     "razorpay_payment_id": razorpay_payment_id,
                     "amount": str(payment.amount),
@@ -1471,6 +1535,8 @@ class AdvertisementService:
         receipt_no = razorpay_payment_id
         try:
             purpose_prefix = "Guest Advertisement" if is_guest else "Advertisement"
+            if is_renewal:
+                purpose_prefix = f"{purpose_prefix} Renewal"
             receipt = await ReceiptService(self.session).get_or_create_receipt(
                 payment,
                 donor_name=ad.person_name,
@@ -1482,16 +1548,15 @@ class AdvertisementService:
         except Exception as exc:
             logger.warning("Failed to generate ad receipt: %s", exc)
 
-        # Deduplicated notification for Super Admin + Advertiser
+        # Deduplicated notification per order for Super Admin + Advertiser
         try:
-            n_check = await self.session.execute(
-                select(Notification.id)
-                .where(
-                    Notification.entity_id == ad.id,
-                    Notification.notification_type == "AD_PAYMENT",
-                )
-                .limit(1)
+            n_stmt = select(Notification.id).where(
+                Notification.entity_id == ad.id,
+                Notification.notification_type == "AD_PAYMENT",
             )
+            if is_renewal and razorpay_order_id:
+                n_stmt = n_stmt.where(Notification.data.contains(razorpay_order_id))
+            n_check = await self.session.execute(n_stmt.limit(1))
             if n_check.scalar_one_or_none() is None:
                 from app.services.notification_service import (
                     create_payment_notification,
@@ -1570,6 +1635,23 @@ class AdvertisementService:
             raise BadRequestException(
                 "Payment order does not match this advertisement.",
                 "PAYMENT_ORDER_MISMATCH",
+            )
+        meta = self._parse_payment_meta(payment)
+        meta_ad_id = meta.get("advertisement_id")
+        if meta_ad_id is not None and str(meta_ad_id) != str(ad.id):
+            raise BadRequestException(
+                "Payment order does not match this advertisement.",
+                "PAYMENT_ORDER_MISMATCH",
+            )
+        if meta_ad_id is None and ad.payment_id != payment.id:
+            raise BadRequestException(
+                "Payment order does not match this advertisement.",
+                "PAYMENT_ORDER_MISMATCH",
+            )
+        if payment.status == PaymentStatus.CANCELLED.value:
+            raise BadRequestException(
+                "This payment order has been cancelled.",
+                "PAYMENT_ORDER_CANCELLED",
             )
 
         is_valid = verify_razorpay_payment_signature(
@@ -2013,3 +2095,326 @@ class AdvertisementService:
         media = await MediaRepository(self.session).get_by_object_key(object_key)
         if media is not None:
             await MediaRepository(self.session).delete(media)
+
+    # ── Draft Deletion & User-Facing Renewal ───────────────────────────
+
+    @staticmethod
+    def _is_unpaid_draft(ad: Advertisement) -> bool:
+        status_val = (ad.status or "").upper()
+        pay_status = (ad.payment_status or "PENDING").upper()
+        return (
+            status_val == AdvertisementStatus.DRAFT.value
+            and pay_status in (PaymentStatus.PENDING.value, PaymentStatus.FAILED.value)
+            and not bool(ad.is_active)
+        )
+
+    async def _cancel_pending_payments_for_ad(self, ad: Advertisement) -> None:
+        """Mark any pending payment orders linked to this advertisement as CANCELLED."""
+        pending_payments: list[Payment] = []
+        if ad.payment_id:
+            linked = await self.payments.get_by_id(ad.payment_id)
+            if linked is not None:
+                pending_payments.append(linked)
+
+        meta_matches = (
+            await self.session.execute(
+                select(Payment).where(
+                    Payment.status == PaymentStatus.PENDING.value,
+                    Payment.workflow.in_(
+                        [
+                            PaymentWorkflow.ADVERTISEMENT_SUBSCRIPTION.value,
+                            PaymentWorkflow.GUEST_ADVERTISEMENT.value,
+                        ]
+                    ),
+                    Payment.provider_metadata.contains(f'"advertisement_id": "{ad.id}"'),
+                )
+            )
+        ).scalars().all()
+        seen_ids = {p.id for p in pending_payments}
+        for row in meta_matches:
+            if row.id not in seen_ids:
+                pending_payments.append(row)
+                seen_ids.add(row.id)
+
+        for payment in pending_payments:
+            if payment.status == PaymentStatus.PENDING.value:
+                payment.status = PaymentStatus.CANCELLED.value
+
+    async def cancel_or_delete_advertisement(
+        self,
+        advertisement_id: uuid.UUID,
+        *,
+        current_user: User,
+        draft_only: bool = False,
+        ip_address: str | None = None,
+        user_agent: str | None = None,
+    ) -> None:
+        """Delete an ad (Admin) or cancel/delete an owner's own unpaid draft ad."""
+        ad = await self.ads.get_by_id(advertisement_id)
+        if ad is None or ad.is_deleted:
+            raise NotFoundException("Advertisement", str(advertisement_id))
+
+        role = resolve_role_name(current_user.role.name) if current_user.role else None
+        is_super_admin = role is RoleName.SUPER_ADMIN
+        is_owner = ad.advertiser_id == current_user.id
+        is_unpaid_draft = self._is_unpaid_draft(ad)
+
+        if draft_only:
+            if not is_owner and not is_super_admin:
+                raise ForbiddenException(
+                    "You can only delete your own draft advertisements."
+                )
+            if not is_unpaid_draft:
+                raise BadRequestException(
+                    "Only unpaid draft advertisements can be deleted.",
+                    "ONLY_UNPAID_DRAFT_DELETABLE",
+                )
+        elif is_super_admin:
+            pass
+        elif role is RoleName.GROUP_ADMIN:
+            if is_owner and is_unpaid_draft:
+                pass
+            else:
+                admin_group_id = await get_admin_scope(self.session, current_user)
+                if ad.group_id is not None and ad.group_id == admin_group_id:
+                    pass
+                elif is_owner:
+                    raise BadRequestException(
+                        "Only unpaid draft advertisements can be deleted.",
+                        "ONLY_UNPAID_DRAFT_DELETABLE",
+                    )
+                else:
+                    raise ForbiddenException("Operation is limited to your own group")
+        else:
+            if not is_owner:
+                raise ForbiddenException(
+                    "You can only delete your own draft advertisements."
+                )
+            if not is_unpaid_draft:
+                raise BadRequestException(
+                    "Only unpaid draft advertisements can be deleted.",
+                    "ONLY_UNPAID_DRAFT_DELETABLE",
+                )
+
+        await self._cancel_pending_payments_for_ad(ad)
+        await self.delete_all_for_ad(ad)
+        await self.ads.delete(ad)
+        await AuditService(self.session).log(
+            AuditAction.ADVERTISEMENT_DELETE,
+            user_id=current_user.id,
+            entity_type="advertisement",
+            entity_id=ad.id,
+            details={"unpaid_draft": is_unpaid_draft},
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        await self.session.flush()
+
+    async def _resolve_plan_for_renewal(
+        self,
+        *,
+        caller_role: RoleName | None,
+        ad: Advertisement,
+        plan_id: uuid.UUID | None,
+        subscription_plan_id: uuid.UUID | None,
+        guest_plan_id: uuid.UUID | None,
+        subscription_months: int | None,
+        requested_amount: Decimal | float | None,
+    ) -> tuple[AdvertisementSubscriptionPlan | GuestAdvertisementPlan, bool]:
+        if caller_role is RoleName.SUPER_ADMIN:
+            chosen_id = guest_plan_id or plan_id or subscription_plan_id
+            if guest_plan_id is not None:
+                plan = await self.get_guest_plan(guest_plan_id, require_active=True)
+                self._verify_requested_amount(plan.price, requested_amount)
+                return plan, True
+            if chosen_id is not None:
+                sub_plan = await self.plans.get_by_id(chosen_id)
+                if sub_plan is not None and sub_plan.is_active:
+                    self._verify_requested_amount(sub_plan.price, requested_amount)
+                    return sub_plan, False
+                guest_plan = await self.guest_plans.get_by_id(chosen_id)
+                if guest_plan is not None and guest_plan.is_active:
+                    self._verify_requested_amount(guest_plan.price, requested_amount)
+                    return guest_plan, True
+                raise BadRequestException(
+                    "Select a valid advertisement subscription plan",
+                    "INVALID_SUBSCRIPTION_PLAN",
+                )
+            fallback_role = (ad.advertiser_type or "ALL").strip().upper()
+            if fallback_role not in VALID_PLAN_ROLES:
+                fallback_role = "ALL"
+            return await self.resolve_plan_for_booking(
+                user_role=fallback_role,
+                subscription_months=subscription_months,
+                requested_amount=requested_amount,
+            )
+
+        user_role = caller_role.value if caller_role else RoleName.MEMBER.value
+        return await self.resolve_plan_for_booking(
+            user_role=user_role,
+            plan_id=plan_id,
+            subscription_plan_id=subscription_plan_id,
+            guest_plan_id=guest_plan_id,
+            subscription_months=subscription_months,
+            requested_amount=requested_amount,
+        )
+
+    async def renew_advertisement(
+        self,
+        advertisement_id: uuid.UUID,
+        *,
+        current_user: User,
+        plan_id: uuid.UUID | None = None,
+        subscription_plan_id: uuid.UUID | None = None,
+        guest_plan_id: uuid.UUID | None = None,
+        subscription_months: int | None = None,
+        requested_amount: Decimal | float | None = None,
+        start_date: str | datetime | date | None = None,
+        ip_address: str | None = None,
+        user_agent: str | None = None,
+    ) -> tuple[Advertisement, GuestAdOrderPayload | None, str, bool]:
+        """Renew an expired advertisement using server-resolved plan pricing and payment_mode."""
+        ad = await self.ads.get_by_id(advertisement_id)
+        if ad is None or ad.is_deleted:
+            raise NotFoundException("Advertisement", str(advertisement_id))
+
+        caller_role = resolve_role_name(current_user.role.name) if current_user.role else None
+        is_owner = ad.advertiser_id == current_user.id
+        if caller_role is RoleName.SUPER_ADMIN or is_owner:
+            pass
+        elif caller_role is RoleName.GROUP_ADMIN:
+            await assert_group_access(self.session, current_user, ad.group_id)
+        else:
+            raise ForbiddenException("You can only renew your own advertisements.")
+
+        now_dt = _now_utc()
+        expiry_dt = ad.end_date or ad.subscription_expiry_date
+        if expiry_dt is not None and expiry_dt.tzinfo is None:
+            expiry_dt = expiry_dt.replace(tzinfo=UTC)
+        is_expired = ad.status == AdvertisementStatus.EXPIRED.value or (
+            ad.status == AdvertisementStatus.APPROVED.value
+            and expiry_dt is not None
+            and expiry_dt < now_dt
+        )
+        if not is_expired:
+            raise BadRequestException(
+                "Only expired advertisements can be renewed.",
+                "AD_NOT_EXPIRED",
+            )
+
+        plan, is_guest_plan = await self._resolve_plan_for_renewal(
+            caller_role=caller_role,
+            ad=ad,
+            plan_id=plan_id,
+            subscription_plan_id=subscription_plan_id,
+            guest_plan_id=guest_plan_id,
+            subscription_months=subscription_months,
+            requested_amount=requested_amount,
+        )
+
+        start_dt = parse_start_datetime(start_date)
+        end_dt = compute_campaign_end(
+            start_dt,
+            getattr(plan, "duration_type", "MONTHS"),
+            int(getattr(plan, "duration_value", None) or plan.months or 1),
+        )
+        plan_price = Decimal(str(plan.price)).quantize(Decimal("0.01"))
+        if plan_price <= Decimal("0"):
+            raise BadRequestException(
+                "Plan price must be greater than zero.",
+                "INVALID_PLAN_PRICE",
+            )
+
+        config = await self.get_config()
+        if config.payment_mode == "TEST_BYPASS":
+            await self._cancel_pending_payments_for_ad(ad)
+            ad.subscription_months = int(plan.months)
+            ad.subscription_plan_id = None if is_guest_plan else plan.id
+            ad.guest_plan_id = plan.id if is_guest_plan else None
+            ad.guest_plan_label = plan.label
+            ad.amount = plan_price
+            ad.currency = plan.currency or "INR"
+            ad.start_date = start_dt
+            ad.end_date = end_dt
+            ad.subscription_start_date = start_dt
+            ad.subscription_expiry_date = end_dt
+            ad.purchased_at = now_dt
+            ad.submitted_at = now_dt
+            ad.payment_id = None
+            ad.payment_mode = "TEST_BYPASS"
+            ad.payment_status = "TEST_BYPASS"
+            ad.rejection_reason = None
+
+            if config.require_approval:
+                ad.status = AdvertisementStatus.PENDING_APPROVAL.value
+                ad.is_active = False
+                ad.approved_by = None
+                ad.approved_at = None
+            else:
+                ad.status = AdvertisementStatus.APPROVED.value
+                ad.is_active = True
+                ad.approved_by = current_user.id
+                ad.approved_at = now_dt
+
+            await AuditService(self.session).log(
+                AuditAction.ADVERTISEMENT_UPDATE,
+                user_id=current_user.id,
+                entity_type="advertisement",
+                entity_id=ad.id,
+                details={
+                    "action": "renew",
+                    "payment_mode": "TEST_BYPASS",
+                    "plan_id": str(plan.id),
+                    "plan_label": plan.label,
+                    "months": int(plan.months),
+                    "amount": str(plan_price),
+                    "require_approval": config.require_approval,
+                },
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            await self.session.flush()
+            await self.session.refresh(ad)
+            return ad, None, "TEST_BYPASS", config.require_approval
+
+        # RAZORPAY mode: create Razorpay order and store renewal details until verified
+        renewal_meta = {
+            "plan_id": str(plan.id),
+            "is_guest_plan": is_guest_plan,
+            "plan_label": plan.label,
+            "months": int(plan.months),
+            "amount": str(plan_price),
+            "currency": plan.currency or "INR",
+            "start_date": start_dt.isoformat(),
+            "end_date": end_dt.isoformat(),
+            "require_approval": bool(config.require_approval),
+        }
+        rzp_order, payment = self._create_razorpay_order_for_ad(
+            ad,
+            amount=plan_price,
+            user_id=current_user.id,
+            extra_meta={"action": "renew", "renewal": renewal_meta},
+            plan_label_override=plan.label,
+        )
+        await self.session.flush()
+        order_payload = self._order_payload(ad, payment, rzp_order)
+
+        await AuditService(self.session).log(
+            AuditAction.ADVERTISEMENT_UPDATE,
+            user_id=current_user.id,
+            entity_type="advertisement",
+            entity_id=ad.id,
+            details={
+                "action": "renew_order_created",
+                "payment_mode": "RAZORPAY",
+                "plan_id": str(plan.id),
+                "plan_label": plan.label,
+                "amount": str(plan_price),
+                "razorpay_order_id": rzp_order["id"],
+            },
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        await self.session.flush()
+        await self.session.refresh(ad)
+        return ad, order_payload, "RAZORPAY", config.require_approval

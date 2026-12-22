@@ -1045,7 +1045,10 @@ class PaymentService:
                 )
                 ad = res.scalar_one_or_none()
 
-            if ad is not None:
+            if payment.status == PaymentStatus.CANCELLED.value:
+                return
+
+            if ad is not None and not ad.is_deleted:
                 await AdvertisementService(self.session).complete_guest_ad_payment(
                     ad=ad,
                     payment=payment,
