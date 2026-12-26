@@ -1021,18 +1021,16 @@ class AuthService:
             "retry_after_seconds": cooldown_seconds,
         }
 
-    async def reset_password_with_email_otp(
+    async def _verify_password_reset_otp_record(
         self,
         *,
         email: str | None = None,
         phone_number: str | None = None,
         otp: str,
-        password: str,
-        confirm_password: str,
         ip_address: str | None = None,
         user_agent: str | None = None,
-    ) -> None:
-        """Verify an email OTP and update the user's password."""
+    ) -> tuple[User, PasswordResetOtp, datetime]:
+        """Validate identifier + 6-digit OTP against the latest unused OTP record."""
         clean_email = email.strip().lower() if email and email.strip() else None
         clean_phone = (
             phone_number.strip() if phone_number and phone_number.strip() else None
@@ -1045,12 +1043,6 @@ class AuthService:
         clean_otp = otp.strip()
         if not clean_otp.isdigit() or len(clean_otp) != 6:
             raise BadRequestException("OTP must be a 6-digit number.")
-        if len(password) < 8:
-            raise BadRequestException("Password must be at least 8 characters long.")
-        if len(password) > 128:
-            raise BadRequestException("Password must not exceed 128 characters.")
-        if password != confirm_password:
-            raise BadRequestException("Password and confirm password do not match.")
 
         user = await self._find_user_for_password_reset(
             email=clean_email, phone_number=clean_phone
@@ -1107,6 +1099,63 @@ class AuthService:
             )
             await self.session.commit()
             raise BadRequestException("Invalid OTP. Please try again.")
+
+        return user, record, now
+
+    async def verify_forgot_password_otp(
+        self,
+        *,
+        email: str | None = None,
+        phone_number: str | None = None,
+        otp: str,
+        ip_address: str | None = None,
+        user_agent: str | None = None,
+    ) -> None:
+        """Verify an email OTP without consuming it (kept valid for /reset)."""
+        user, record, _ = await self._verify_password_reset_otp_record(
+            email=email,
+            phone_number=phone_number,
+            otp=otp,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        await self.audit.log(
+            AuditAction.OTP_VERIFY,
+            user_id=user.id,
+            entity_type="password_reset_otp",
+            entity_id=record.id,
+            details={"email": self._mask_email(record.email)},
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        await self.session.flush()
+
+    async def reset_password_with_email_otp(
+        self,
+        *,
+        email: str | None = None,
+        phone_number: str | None = None,
+        otp: str,
+        password: str,
+        confirm_password: str,
+        ip_address: str | None = None,
+        user_agent: str | None = None,
+    ) -> None:
+        """Verify an email OTP and update the user's password."""
+        if len(password) < 8:
+            raise BadRequestException("Password must be at least 8 characters long.")
+        if len(password) > 128:
+            raise BadRequestException("Password must not exceed 128 characters.")
+        if password != confirm_password:
+            raise BadRequestException("Password and confirm password do not match.")
+
+        user, record, now = await self._verify_password_reset_otp_record(
+            email=email,
+            phone_number=phone_number,
+            otp=otp,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
 
         user.password_hash = hash_password(password)
         record.used_at = now

@@ -16,6 +16,8 @@ from app.schemas.auth import (
     ForgotPasswordResetResponse,
     ForgotPasswordSendOtpRequest,
     ForgotPasswordSendOtpResponse,
+    ForgotPasswordVerifyOtpRequest,
+    ForgotPasswordVerifyOtpResponse,
     LoginRequest,
     LogoutRequest,
     OAuth2TokenResponse,
@@ -264,6 +266,27 @@ async def forgot_password_send_otp(
         user_agent=ua,
     )
     return ForgotPasswordSendOtpResponse(**result)
+
+
+@router.post(
+    "/forgot-password/verify-otp",
+    response_model=ForgotPasswordVerifyOtpResponse,
+)
+async def forgot_password_verify_otp(
+    body: ForgotPasswordVerifyOtpRequest,
+    request: Request,
+    db: DBSession,
+):
+    """Verify the 6-digit password reset OTP without consuming it."""
+    ip, ua = _request_context(request)
+    await AuthService(db).verify_forgot_password_otp(
+        email=body.email,
+        phone_number=body.phone_number,
+        otp=body.otp,
+        ip_address=ip,
+        user_agent=ua,
+    )
+    return ForgotPasswordVerifyOtpResponse(message="OTP verified.")
 
 
 @router.post(

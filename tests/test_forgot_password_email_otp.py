@@ -501,6 +501,7 @@ def test_openapi_deprecated_and_active_auth_routes():
     paths = schema["paths"]
 
     assert "/api/v1/auth/forgot-password/send-otp" in paths
+    assert "/api/v1/auth/forgot-password/verify-otp" in paths
     assert "/api/v1/auth/forgot-password/reset" in paths
     assert paths["/api/v1/auth/login/otp"]["post"].get("deprecated") is True
     assert paths["/api/v1/auth/reset-password"]["post"].get("deprecated") is True
@@ -601,3 +602,105 @@ def test_registration_and_guest_registration_do_not_require_id_token():
         confirm_password="Password@1",
     )
     assert guest.phone_number == "9876543210"
+
+
+def test_verify_otp_success_keeps_otp_usable_for_reset_by_email_and_phone(env_setup):
+    send_resp = env_setup.client.post(
+        "/api/v1/auth/forgot-password/send-otp",
+        json={"phone_number": "9876543210"},
+    )
+    assert send_resp.status_code == 200
+    otp = env_setup.sent_emails[-1]["otp"]
+
+    verify_resp = env_setup.client.post(
+        "/api/v1/auth/forgot-password/verify-otp",
+        json={"phone_number": "9876543210", "otp": otp},
+    )
+    assert verify_resp.status_code == 200, verify_resp.text
+    assert verify_resp.json() == {"success": True, "message": "OTP verified."}
+    # Must NOT mark used_at yet so /reset still works
+    assert env_setup.session.otps[-1].used_at is None
+
+    # Also verifies with email identifier
+    verify_email_resp = env_setup.client.post(
+        "/api/v1/auth/forgot-password/verify-otp",
+        json={"email": "RAHUL.JAIN@Gmail.com", "otp": otp},
+    )
+    assert verify_email_resp.status_code == 200
+    assert env_setup.session.otps[-1].used_at is None
+
+    # Now /reset succeeds and consumes the OTP
+    reset_resp = env_setup.client.post(
+        "/api/v1/auth/forgot-password/reset",
+        json={
+            "phone_number": "9876543210",
+            "otp": otp,
+            "password": "NewPassword@1",
+            "confirm_password": "NewPassword@1",
+        },
+    )
+    assert reset_resp.status_code == 200
+    assert env_setup.session.otps[-1].used_at is not None
+
+
+def test_verify_otp_wrong_expired_no_record_and_max_attempts(env_setup):
+    # No active OTP record -> 400
+    no_record = env_setup.client.post(
+        "/api/v1/auth/forgot-password/verify-otp",
+        json={"email": "rahul.jain@gmail.com", "otp": "482913"},
+    )
+    assert no_record.status_code == 400
+    assert no_record.json()["message"] == "Please request a new OTP."
+
+    # Missing identifier -> 400
+    no_id = env_setup.client.post(
+        "/api/v1/auth/forgot-password/verify-otp",
+        json={"otp": "482913"},
+    )
+    assert no_id.status_code == 400
+
+    # User not found -> 404
+    not_found = env_setup.client.post(
+        "/api/v1/auth/forgot-password/verify-otp",
+        json={"email": "missing@example.com", "otp": "482913"},
+    )
+    assert not_found.status_code == 404
+
+    # Send OTP and test wrong attempts -> 400 then 429
+    send_resp = env_setup.client.post(
+        "/api/v1/auth/forgot-password/send-otp",
+        json={"email": "rahul.jain@gmail.com"},
+    )
+    assert send_resp.status_code == 200
+    real_otp = env_setup.sent_emails[-1]["otp"]
+    wrong_otp = "000000" if real_otp != "000000" else "999999"
+
+    for attempt in range(1, 6):
+        wrong_resp = env_setup.client.post(
+            "/api/v1/auth/forgot-password/verify-otp",
+            json={"email": "rahul.jain@gmail.com", "otp": wrong_otp},
+        )
+        assert wrong_resp.status_code == 400
+        assert wrong_resp.json()["success"] is False
+        assert wrong_resp.json()["message"] == "Invalid OTP. Please try again."
+        assert env_setup.session.otps[-1].attempts == attempt
+
+    # 6th attempt hits max attempts -> 429 even with real OTP
+    locked = env_setup.client.post(
+        "/api/v1/auth/forgot-password/verify-otp",
+        json={"email": "rahul.jain@gmail.com", "otp": real_otp},
+    )
+    assert locked.status_code == 429
+    assert locked.json()["success"] is False
+    assert locked.json()["message"] == "Too many wrong attempts. Please request a new OTP."
+
+    # Expired OTP -> 400
+    env_setup.session.otps[-1].attempts = 0
+    env_setup.session.otps[-1].expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    expired = env_setup.client.post(
+        "/api/v1/auth/forgot-password/verify-otp",
+        json={"email": "rahul.jain@gmail.com", "otp": real_otp},
+    )
+    assert expired.status_code == 400
+    assert expired.json()["success"] is False
+    assert expired.json()["message"] == "OTP has expired. Please request a new OTP."

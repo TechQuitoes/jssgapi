@@ -196,6 +196,36 @@ class ForgotPasswordSendOtpResponse(BaseModel):
     retry_after_seconds: int
 
 
+class ForgotPasswordVerifyOtpRequest(BaseModel):
+    email: str | None = Field(default=None, max_length=255)
+    phone_number: str | None = Field(default=None, max_length=20)
+    otp: str = Field(default="", max_length=12)
+
+    @field_validator("email", "phone_number", mode="before")
+    @classmethod
+    def _strip_identifier(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned if cleaned else None
+        return value
+
+    @field_validator("otp", mode="before")
+    @classmethod
+    def _strip_otp(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class ForgotPasswordVerifyOtpResponse(BaseModel):
+    success: bool = True
+    message: str
+
+
 class ForgotPasswordEmailOtpResetRequest(BaseModel):
     email: str | None = Field(default=None, max_length=255)
     phone_number: str | None = Field(default=None, max_length=20)
