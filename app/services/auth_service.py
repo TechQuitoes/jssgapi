@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac as hmac_module
 import logging
+import math
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,6 +21,7 @@ from app.core.exceptions import (
     BadRequestException,
     ForbiddenException,
     NotFoundException,
+    TooManyRequestsException,
     UnauthorizedException,
     UserNotFoundException,
     ValidationException,
@@ -32,19 +34,26 @@ from app.core.security import (
     is_token_version_valid,
     verify_password,
 )
+from app.integrations.email import send_password_reset_otp_email
 from app.integrations.firebase import verify_id_token as firebase_verify_id_token
 from app.integrations.msg91 import send_otp as msg91_send_otp
 from app.integrations.sms import is_dev_sms, send_otp
 from app.models.family import FamilyMember
 from app.models.group import SocialGroup
+from app.models.member import Member
 from app.models.member_group import MemberGroupMembership
 from app.models.otp_code import OtpCode
+from app.models.password_reset_otp import PasswordResetOtp
 from app.models.user import RefreshToken, Role, User
 from app.repositories.member_repository import MemberRepository
 from app.repositories.user_repository import UserRepository
 from app.services.audit_service import AuditService
 from app.utils.helpers import hash_refresh_token
-from app.utils.validators import normalize_phone_number, validate_password
+from app.utils.validators import (
+    normalize_phone_number,
+    validate_email,
+    validate_password,
+)
 
 settings = get_settings()
 
@@ -830,6 +839,295 @@ class AuthService:
             entity_type="user",
             entity_id=user.id,
             details={"phone": self._mask_phone(verified_phone)},
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        await self.session.flush()
+
+    @staticmethod
+    def _mask_email(email: str) -> str:
+        local, _, domain = email.partition("@")
+        if not local or not domain:
+            return "***"
+        return f"{local[0]}***@{domain}"
+
+    @staticmethod
+    def _generate_reset_otp() -> str:
+        return str(100000 + secrets.randbelow(900000))
+
+    @staticmethod
+    def _hash_reset_otp(user_id: UUID, email: str, otp: str, secret: str) -> str:
+        return hashlib.sha256(
+            f"{user_id}:{email}:{otp}:{secret}".encode()
+        ).hexdigest()
+
+    async def _find_user_for_password_reset(
+        self,
+        *,
+        email: str | None,
+        phone_number: str | None,
+    ) -> User | None:
+        if email:
+            if not validate_email(email):
+                raise BadRequestException("Please enter a valid email address.")
+            result = await self.session.execute(
+                select(User)
+                .where(
+                    func.lower(func.trim(User.email)) == email,
+                    User.is_deleted.is_(False),
+                )
+                .limit(1)
+            )
+            user = result.scalar_one_or_none()
+            if user is None:
+                member_result = await self.session.execute(
+                    select(User)
+                    .join(Member, Member.user_id == User.id)
+                    .where(
+                        func.lower(func.trim(Member.contact_email)) == email,
+                        User.is_deleted.is_(False),
+                        Member.is_deleted.is_(False),
+                    )
+                    .limit(1)
+                )
+                user = member_result.scalar_one_or_none()
+            return user
+
+        assert phone_number is not None
+        try:
+            normalized = normalize_phone_number(phone_number)
+        except ValidationException:
+            raise BadRequestException("Please enter a valid mobile number.") from None
+
+        user = await self._get_user_by_phone_forms(normalized)
+        if user is not None and user.is_deleted:
+            return None
+        return user
+
+    async def _resolve_user_reset_email(self, user: User) -> str | None:
+        candidate = (user.email or "").strip().lower()
+        if candidate and validate_email(candidate):
+            return candidate
+        member = await self.members.get_by_user_id(user.id)
+        if member is not None and member.contact_email:
+            member_email = member.contact_email.strip().lower()
+            if member_email and validate_email(member_email):
+                return member_email
+        return None
+
+    async def send_forgot_password_otp(
+        self,
+        *,
+        email: str | None = None,
+        phone_number: str | None = None,
+        ip_address: str | None = None,
+        user_agent: str | None = None,
+    ) -> dict[str, Any]:
+        """Generate and email a 6-digit OTP for password reset."""
+        clean_email = email.strip().lower() if email and email.strip() else None
+        clean_phone = (
+            phone_number.strip() if phone_number and phone_number.strip() else None
+        )
+        if not clean_email and not clean_phone:
+            raise BadRequestException(
+                "Please provide your registered email or mobile number."
+            )
+
+        user = await self._find_user_for_password_reset(
+            email=clean_email, phone_number=clean_phone
+        )
+        if user is None:
+            raise UserNotFoundException(
+                "No account found with this email or mobile number."
+            )
+
+        resolved_email = await self._resolve_user_reset_email(user)
+        if not resolved_email:
+            raise BadRequestException(
+                "No email is linked to this account. Please contact your Group Admin to reset your password."
+            )
+
+        cfg = get_settings()
+        now = datetime.now(UTC)
+        cooldown_seconds = cfg.otp_resend_cooldown_seconds
+
+        latest_result = await self.session.execute(
+            select(PasswordResetOtp)
+            .where(PasswordResetOtp.user_id == user.id)
+            .order_by(PasswordResetOtp.created_at.desc())
+            .limit(1)
+        )
+        latest = latest_result.scalar_one_or_none()
+        if latest is not None and latest.created_at is not None:
+            created_at = (
+                latest.created_at
+                if latest.created_at.tzinfo is not None
+                else latest.created_at.replace(tzinfo=UTC)
+            )
+            elapsed = (now - created_at).total_seconds()
+            if elapsed < cooldown_seconds:
+                remaining = max(1, math.ceil(cooldown_seconds - elapsed))
+                raise TooManyRequestsException(
+                    "Please wait before requesting a new OTP.",
+                    extra={"retry_after_seconds": remaining},
+                )
+
+        await self.session.execute(
+            update(PasswordResetOtp)
+            .where(
+                PasswordResetOtp.user_id == user.id,
+                PasswordResetOtp.used_at.is_(None),
+            )
+            .values(used_at=now)
+        )
+
+        otp = self._generate_reset_otp()
+        expiry_minutes = cfg.otp_expiry_minutes
+        expires_at = now + timedelta(minutes=expiry_minutes)
+        otp_hash = self._hash_reset_otp(user.id, resolved_email, otp, cfg.jwt_secret)
+
+        record = PasswordResetOtp(
+            user_id=user.id,
+            email=resolved_email,
+            otp_hash=otp_hash,
+            attempts=0,
+            expires_at=expires_at,
+        )
+        self.session.add(record)
+
+        masked_email = self._mask_email(resolved_email)
+        await self.audit.log(
+            AuditAction.OTP_REQUEST,
+            user_id=user.id,
+            entity_type="password_reset_otp",
+            entity_id=user.id,
+            details={"email": masked_email},
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        await self.session.flush()
+
+        await send_password_reset_otp_email(
+            to_email=resolved_email,
+            otp=otp,
+            expiry_minutes=expiry_minutes,
+            recipient_name=user.full_name,
+        )
+
+        return {
+            "message": "OTP sent to your registered email.",
+            "masked_email": masked_email,
+            "expires_in_seconds": expiry_minutes * 60,
+            "retry_after_seconds": cooldown_seconds,
+        }
+
+    async def reset_password_with_email_otp(
+        self,
+        *,
+        email: str | None = None,
+        phone_number: str | None = None,
+        otp: str,
+        password: str,
+        confirm_password: str,
+        ip_address: str | None = None,
+        user_agent: str | None = None,
+    ) -> None:
+        """Verify an email OTP and update the user's password."""
+        clean_email = email.strip().lower() if email and email.strip() else None
+        clean_phone = (
+            phone_number.strip() if phone_number and phone_number.strip() else None
+        )
+        if not clean_email and not clean_phone:
+            raise BadRequestException(
+                "Please provide your registered email or mobile number."
+            )
+
+        clean_otp = otp.strip()
+        if not clean_otp.isdigit() or len(clean_otp) != 6:
+            raise BadRequestException("OTP must be a 6-digit number.")
+        if len(password) < 8:
+            raise BadRequestException("Password must be at least 8 characters long.")
+        if len(password) > 128:
+            raise BadRequestException("Password must not exceed 128 characters.")
+        if password != confirm_password:
+            raise BadRequestException("Password and confirm password do not match.")
+
+        user = await self._find_user_for_password_reset(
+            email=clean_email, phone_number=clean_phone
+        )
+        if user is None:
+            raise UserNotFoundException(
+                "No account found with this email or mobile number."
+            )
+
+        result = await self.session.execute(
+            select(PasswordResetOtp)
+            .where(
+                PasswordResetOtp.user_id == user.id,
+                PasswordResetOtp.used_at.is_(None),
+            )
+            .order_by(PasswordResetOtp.created_at.desc())
+            .limit(1)
+        )
+        record = result.scalar_one_or_none()
+        if record is None:
+            raise BadRequestException("Please request a new OTP.")
+
+        cfg = get_settings()
+        now = datetime.now(UTC)
+        expires_at = (
+            record.expires_at
+            if record.expires_at.tzinfo is not None
+            else record.expires_at.replace(tzinfo=UTC)
+        )
+        if now > expires_at:
+            raise BadRequestException("OTP has expired. Please request a new OTP.")
+
+        if record.attempts >= cfg.otp_max_attempts:
+            raise TooManyRequestsException(
+                "Too many wrong attempts. Please request a new OTP."
+            )
+
+        expected_hash = self._hash_reset_otp(
+            user.id, record.email, clean_otp, cfg.jwt_secret
+        )
+        if not hmac_module.compare_digest(expected_hash, record.otp_hash):
+            record.attempts += 1
+            await self.audit.log(
+                AuditAction.OTP_FAILED,
+                user_id=user.id,
+                entity_type="password_reset_otp",
+                entity_id=record.id,
+                details={
+                    "email": self._mask_email(record.email),
+                    "attempt": record.attempts,
+                },
+                ip_address=ip_address,
+                user_agent=user_agent,
+            )
+            await self.session.commit()
+            raise BadRequestException("Invalid OTP. Please try again.")
+
+        user.password_hash = hash_password(password)
+        record.used_at = now
+        await self.session.execute(
+            update(PasswordResetOtp)
+            .where(
+                PasswordResetOtp.user_id == user.id,
+                PasswordResetOtp.used_at.is_(None),
+            )
+            .values(used_at=now)
+        )
+        await self.users.revoke_all_user_tokens(user)
+        await self.audit.log(
+            AuditAction.PASSWORD_CHANGE,
+            user_id=user.id,
+            entity_type="user",
+            entity_id=user.id,
+            details={
+                "method": "email_otp",
+                "email": self._mask_email(record.email),
+            },
             ip_address=ip_address,
             user_agent=user_agent,
         )

@@ -11,7 +11,11 @@ from app.dependencies import CurrentUser, DBSession
 from app.schemas.auth import (
     AuthResponse,
     ChangePasswordRequest,
+    ForgotPasswordEmailOtpResetRequest,
     ForgotPasswordRequest,
+    ForgotPasswordResetResponse,
+    ForgotPasswordSendOtpRequest,
+    ForgotPasswordSendOtpResponse,
     LoginRequest,
     LogoutRequest,
     OAuth2TokenResponse,
@@ -54,8 +58,12 @@ async def login(body: LoginRequest, request: Request, db: DBSession):
     )
 
 
-@router.post("/login/otp", response_model=AuthResponse)
+@router.post("/login/otp", response_model=AuthResponse, deprecated=True)
 async def otp_login(body: OtpLoginRequest, request: Request, db: DBSession):
+    """DEPRECATED: Firebase Phone OTP login is deprecated for new app builds.
+
+    Kept temporarily for backward compatibility with older app versions.
+    """
     ip, ua = _request_context(request)
     result = await AuthService(db).login_with_firebase_otp(
         id_token=body.id_token,
@@ -238,10 +246,59 @@ async def forgot_password(body: ForgotPasswordRequest, request: Request, db: DBS
     return ok("Password updated successfully")
 
 
-@router.post("/reset-password")
+@router.post(
+    "/forgot-password/send-otp",
+    response_model=ForgotPasswordSendOtpResponse,
+)
+async def forgot_password_send_otp(
+    body: ForgotPasswordSendOtpRequest,
+    request: Request,
+    db: DBSession,
+):
+    """Send a 6-digit password reset OTP to the user's registered email."""
+    ip, ua = _request_context(request)
+    result = await AuthService(db).send_forgot_password_otp(
+        email=body.email,
+        phone_number=body.phone_number,
+        ip_address=ip,
+        user_agent=ua,
+    )
+    return ForgotPasswordSendOtpResponse(**result)
+
+
+@router.post(
+    "/forgot-password/reset",
+    response_model=ForgotPasswordResetResponse,
+)
+async def forgot_password_reset(
+    body: ForgotPasswordEmailOtpResetRequest,
+    request: Request,
+    db: DBSession,
+):
+    """Verify email OTP and reset the user's password."""
+    ip, ua = _request_context(request)
+    await AuthService(db).reset_password_with_email_otp(
+        email=body.email,
+        phone_number=body.phone_number,
+        otp=body.otp,
+        password=body.password,
+        confirm_password=body.confirm_password,
+        ip_address=ip,
+        user_agent=ua,
+    )
+    return ForgotPasswordResetResponse(message="Password reset successfully.")
+
+
+@router.post("/reset-password", deprecated=True)
 async def reset_password(
     body: ResetPasswordRequest, request: Request, db: DBSession
 ):
+    """DEPRECATED: Firebase Phone OTP password reset.
+
+    Use ``POST /api/v1/auth/forgot-password/send-otp`` and
+    ``POST /api/v1/auth/forgot-password/reset`` instead. Kept temporarily
+    for backward compatibility with older app versions.
+    """
     ip, ua = _request_context(request)
     await AuthService(db).reset_password(
         phone_number=body.phone_number,

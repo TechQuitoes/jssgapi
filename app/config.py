@@ -95,6 +95,33 @@ class Settings(BaseSettings):
     otp_max_attempts: int = 5
     otp_max_per_phone_per_hour: int = 5
 
+    # Email / SMTP (Forgot Password Email OTP)
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_pass: str = ""
+    smtp_from_name: str = "JSSG"
+    smtp_from_email: str = ""
+    otp_expiry_minutes: int = 10
+    otp_resend_cooldown_seconds: int = 60
+
+    @field_validator(
+        "smtp_host",
+        "smtp_user",
+        "smtp_pass",
+        "smtp_from_name",
+        "smtp_from_email",
+        mode="before",
+    )
+    @classmethod
+    def _normalise_smtp_strings(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = value.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in "\"'":
+            cleaned = cleaned[1:-1].strip()
+        return cleaned
+
     # SMS
     sms_provider: str = ""
     sms_api_key: str = ""

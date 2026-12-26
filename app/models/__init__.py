@@ -43,6 +43,7 @@ from app.models.member_group import (  # noqa: F401
 from app.models.news import News  # noqa: F401
 from app.models.notification import DeviceToken, Notification  # noqa: F401
 from app.models.otp_code import OtpCode  # noqa: F401
+from app.models.password_reset_otp import PasswordResetOtp  # noqa: F401
 from app.models.payment import Payment, PaymentTransaction  # noqa: F401
 from app.models.professional import ProfessionalInformation  # noqa: F401
 from app.models.receipt import Receipt, ReceiptCounter  # noqa: F401

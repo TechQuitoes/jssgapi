@@ -428,8 +428,6 @@ class GroupRepository(BaseRepository[SocialGroup]):
         from app.core.constants import MemberStatus
         from app.repositories.member_repository import post_holder_filter
 
-        pf = post_holder_filter()
-
         legacy_links = select(
             Member.group_id.label("group_id"),
             Member.id.label("member_id"),
@@ -437,7 +435,7 @@ class GroupRepository(BaseRepository[SocialGroup]):
             Member.is_deleted.is_(False),
             Member.membership_status == MemberStatus.APPROVED.value,
             Member.group_id.in_(group_ids),
-            pf,
+            post_holder_filter(group_id=Member.group_id),
         )
 
         membership_links = (
@@ -451,7 +449,7 @@ class GroupRepository(BaseRepository[SocialGroup]):
                 Member.is_deleted.is_(False),
                 Member.membership_status == MemberStatus.APPROVED.value,
                 MemberGroupMembership.group_id.in_(group_ids),
-                pf,
+                post_holder_filter(group_id=MemberGroupMembership.group_id),
             )
         )
 

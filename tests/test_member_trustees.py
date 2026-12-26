@@ -739,3 +739,119 @@ def test_clearing_and_setting_group_designation_syncs_post_holder_columns(
     assert fake_admin.json()["data"]["post_holder_title"] is None
     assert fake_admin.json()["data"]["group_designation"] is None
     assert member["id"] not in _trustee_ids(client, auth)
+
+
+def test_group_admin_added_as_regular_member_in_other_group_not_counted_as_post_holder(
+    client: TestClient, auth: dict
+):
+    """A GROUP_ADMIN of Group A added as a regular member of Group B must count
+    toward Group B's member_count, NOT Group B's post_holder_count, while
+    retaining GROUP_ADMIN role and access on Group A.
+    """
+    group_a_id = _create_group(client, auth)
+    group_b_id = _create_group(client, auth)
+
+    phone_a = _next_phone()
+    engine = create_engine(_psycopg_url(), poolclass=NullPool)
+    try:
+        with Session(engine) as session:
+            user_a = User(
+                phone_number=phone_a,
+                password_hash=hash_password(PASSWORD),
+                full_name="Group A Admin",
+                is_email_verified=True,
+                is_phone_verified=True,
+                role_id=_role_id(session, "GROUP_ADMIN"),
+                group_id=UUID(group_a_id),
+            )
+            session.add(user_a)
+            session.commit()
+            session.refresh(user_a)
+            user_a_id = str(user_a.id)
+    finally:
+        engine.dispose()
+
+    member_a = _create_member(client, auth, user_id=user_a_id, group_id=group_a_id)
+    member_b_admin = _create_role_member(client, auth, "GROUP_ADMIN", group_id=group_b_id)
+
+    # Also test a designation-only post holder (President) of Group A added to Group B.
+    member_a_president = _create_member(
+        client, auth, group_id=group_a_id, group_designation="President"
+    )
+
+    # Approve all created members so group counts include them.
+    for mid in (member_a["id"], member_b_admin["id"], member_a_president["id"]):
+        approve_resp = client.patch(
+            f"/api/v1/members/{mid}",
+            json={"membership_status": "APPROVED"},
+            headers=auth,
+        )
+        assert approve_resp.status_code == 200, approve_resp.text
+
+    # Add Group A's GROUP_ADMIN and Group A's President as regular members of Group B.
+    for mid in (member_a["id"], member_a_president["id"]):
+        add_resp = client.post(
+            f"/api/v1/groups/{group_b_id}/members",
+            json={"member_id": mid},
+            headers=auth,
+        )
+        assert add_resp.status_code in (200, 201), add_resp.text
+
+    # 1. Single-group endpoint GET /groups/{id}
+    group_b_detail = client.get(f"/api/v1/groups/{group_b_id}", headers=auth)
+    assert group_b_detail.status_code == 200, group_b_detail.text
+    gb_data = group_b_detail.json()["data"]
+    assert gb_data["member_count"] == 3
+    assert gb_data["post_holder_count"] == 1
+
+    group_a_detail = client.get(f"/api/v1/groups/{group_a_id}", headers=auth)
+    assert group_a_detail.status_code == 200, group_a_detail.text
+    ga_data = group_a_detail.json()["data"]
+    assert ga_data["member_count"] == 2
+    assert ga_data["post_holder_count"] == 2
+
+    # 2. List endpoint GET /groups matches single-group counts
+    list_resp = client.get(
+        "/api/v1/groups", params={"page_size": 100}, headers=auth
+    )
+    assert list_resp.status_code == 200, list_resp.text
+    groups_by_id = {g["id"]: g for g in list_resp.json()["data"]}
+    assert groups_by_id[group_b_id]["member_count"] == 3
+    assert groups_by_id[group_b_id]["post_holder_count"] == 1
+    assert groups_by_id[group_a_id]["member_count"] == 2
+    assert groups_by_id[group_a_id]["post_holder_count"] == 2
+
+    # 3. GET /trustees?group_id=<group_b_id> matches post_holder_count == 1
+    trustees_b_resp = client.get(
+        "/api/v1/trustees",
+        params={"group_id": group_b_id, "is_current": True, "page_size": 100},
+        headers=auth,
+    )
+    assert trustees_b_resp.status_code == 200, trustees_b_resp.text
+    trustees_b = trustees_b_resp.json()["data"]
+    assert len(trustees_b) == 1
+    assert trustees_b[0]["id"] == member_b_admin["id"]
+    assert trustees_b[0]["group_id"] == group_b_id
+
+    # 4. GET /trustees without group_id keeps Group A's admin on Group A only
+    all_trustees = _trustee_items(client, auth)
+    assert all_trustees[member_a["id"]]["group_id"] == group_a_id
+    assert all_trustees[member_a_president["id"]]["group_id"] == group_a_id
+
+    # 5. Group A's admin still retains GROUP_ADMIN role & access on Group A
+    login_a = client.post(
+        "/api/v1/auth/login",
+        json={"phone_number": phone_a, "password": PASSWORD},
+    )
+    assert login_a.status_code == 200, login_a.text
+    headers_a = {
+        "Authorization": f"Bearer {login_a.json()['tokens']['access_token']}"
+    }
+    assert (
+        client.get(f"/api/v1/groups/{group_a_id}/admins", headers=headers_a).status_code
+        == 200
+    )
+    assert (
+        client.get(f"/api/v1/groups/{group_b_id}/admins", headers=headers_a).status_code
+        == 404
+    )

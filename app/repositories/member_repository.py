@@ -3,7 +3,7 @@ from __future__ import annotations
 from uuid import UUID
 
 from sqlalchemy import String, and_, case, cast, func, or_, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
 from app.core.constants import LEGACY_ROLE_ALIASES, RoleName
 from app.models.family import FamilyMember
@@ -144,7 +144,44 @@ def post_holder_designation_filter():
     return or_(stored.in_(POST_HOLDER_DESIGNATIONS), mirrored)
 
 
-def trustee_role_filter(role: RoleName | None = None):
+def _is_primary_group_member(group_id):
+    """True when ``group_id`` is the member's primary group.
+
+    Secondary memberships in ``member_group_memberships`` (``priority > 1``)
+    are normal group memberships and never promote a member's primary-group
+    role or designation into a post on that secondary group.
+    """
+    primary_mgm = aliased(MemberGroupMembership)
+    return or_(
+        Member.group_id == group_id,
+        and_(
+            Member.group_id.is_(None),
+            select(primary_mgm.id)
+            .where(
+                primary_mgm.member_id == Member.id,
+                primary_mgm.group_id == group_id,
+                primary_mgm.priority == 1,
+            )
+            .exists(),
+        ),
+    )
+
+
+def _user_role_exists(labels: frozenset[str], *extra_conditions):
+    return (
+        select(User.id)
+        .join(Role, Role.id == User.role_id)
+        .where(
+            User.id == Member.user_id,
+            User.is_deleted.is_(False),
+            func.upper(func.btrim(Role.name, _TRIM_CHARS)).in_(labels),
+            *extra_conditions,
+        )
+        .exists()
+    )
+
+
+def trustee_role_filter(role: RoleName | None = None, group_id=None):
     """Members who are post holders of their group.
 
     With no explicit role, a member qualifies when their account carries
@@ -152,29 +189,50 @@ def trustee_role_filter(role: RoleName | None = None):
     :data:`POST_HOLDER_DESIGNATIONS`. Passing a role narrows the result to that
     administrator role only, so a designation-only post holder is not returned.
 
-    The member is not a second record. The member's own ``group_id`` decides
-    which group's post holders they are, so a SUPER_ADMIN is a post holder of
-    the group they were added to rather than of every group.
+    When ``group_id`` is supplied (either a UUID literal or a SQL column), the
+    check is scoped to that specific group: ``GROUP_ADMIN`` matches only when
+    ``User.group_id`` (falling back to the primary group when ``User.group_id``
+    is null) equals ``group_id``, while ``SUPER_ADMIN`` and office designations
+    apply only to the member's primary group.
     """
-    labels = (
-        _TRUSTEE_ROLE_LABELS_BY_ROLE[role] if role is not None else TRUSTEE_ROLE_LABELS
-    )
-    role_condition = (
-        select(User.id)
-        .join(Role, Role.id == User.role_id)
-        .where(
-            User.id == Member.user_id,
-            User.is_deleted.is_(False),
-            func.upper(func.btrim(Role.name, _TRIM_CHARS)).in_(labels),
+    if group_id is None:
+        labels = (
+            _TRUSTEE_ROLE_LABELS_BY_ROLE[role]
+            if role is not None
+            else TRUSTEE_ROLE_LABELS
         )
-        .exists()
+        role_condition = _user_role_exists(labels)
+        if role is not None:
+            return role_condition
+        return or_(role_condition, post_holder_designation_filter())
+
+    primary_match = _is_primary_group_member(group_id)
+    group_admin_labels = _TRUSTEE_ROLE_LABELS_BY_ROLE[RoleName.GROUP_ADMIN]
+    group_admin_condition = or_(
+        _user_role_exists(group_admin_labels, User.group_id == group_id),
+        and_(
+            primary_match,
+            _user_role_exists(group_admin_labels, User.group_id.is_(None)),
+        ),
     )
-    if role is not None:
-        return role_condition
-    return or_(role_condition, post_holder_designation_filter())
+    if role is RoleName.GROUP_ADMIN:
+        return group_admin_condition
+
+    super_admin_condition = and_(
+        primary_match,
+        _user_role_exists(_TRUSTEE_ROLE_LABELS_BY_ROLE[RoleName.SUPER_ADMIN]),
+    )
+    if role is RoleName.SUPER_ADMIN:
+        return super_admin_condition
+
+    return or_(
+        group_admin_condition,
+        super_admin_condition,
+        and_(primary_match, post_holder_designation_filter()),
+    )
 
 
-def post_holder_filter(role: RoleName | None = None):
+def post_holder_filter(role: RoleName | None = None, group_id=None):
     """Canonical SQL filter for post holders across trustee, group, and dashboard queries.
 
     When ``role`` is provided, restricts to users holding that administrator role.
@@ -182,9 +240,13 @@ def post_holder_filter(role: RoleName | None = None):
     non-admin ``post_holder_title`` with ``is_post_holder = True``. Admin-only titles
     such as ``Group Admin`` never qualify a member whose user role is no longer an
     administrator.
+
+    When ``group_id`` is provided, secondary memberships where the user is only a
+    normal member are excluded so a post holder of Group A is not counted as a
+    post holder of Group B.
     """
     if role is not None:
-        return trustee_role_filter(role)
+        return trustee_role_filter(role, group_id=group_id)
 
     non_admin_post_holder = and_(
         Member.is_post_holder.is_(True),
@@ -193,7 +255,12 @@ def post_holder_filter(role: RoleName | None = None):
             func.coalesce(Member.post_holder_title, "")
         ).in_(ADMIN_POST_HOLDER_TITLES),
     )
-    return or_(non_admin_post_holder, trustee_role_filter())
+    if group_id is not None:
+        non_admin_post_holder = and_(
+            _is_primary_group_member(group_id),
+            non_admin_post_holder,
+        )
+    return or_(non_admin_post_holder, trustee_role_filter(group_id=group_id))
 
 
 def member_group_filter(group_id):
@@ -740,7 +807,7 @@ class MemberRepository(BaseRepository[Member]):
         if group_name:
             stmt = stmt.where(group_name_filter(group_name))
         if trustee_only:
-            stmt = stmt.where(post_holder_filter())
+            stmt = stmt.where(post_holder_filter(group_id=group_id))
         if (designation or "").strip():
             stmt = stmt.where(designation_filter(designation.strip()))
 

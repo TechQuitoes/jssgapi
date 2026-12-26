@@ -173,6 +173,61 @@ class ResetPasswordRequest(BaseModel):
         return value
 
 
+class ForgotPasswordSendOtpRequest(BaseModel):
+    email: str | None = Field(default=None, max_length=255)
+    phone_number: str | None = Field(default=None, max_length=20)
+
+    @field_validator("email", "phone_number", mode="before")
+    @classmethod
+    def _strip_empty_to_none(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned if cleaned else None
+        return value
+
+
+class ForgotPasswordSendOtpResponse(BaseModel):
+    success: bool = True
+    message: str
+    masked_email: str
+    expires_in_seconds: int
+    retry_after_seconds: int
+
+
+class ForgotPasswordEmailOtpResetRequest(BaseModel):
+    email: str | None = Field(default=None, max_length=255)
+    phone_number: str | None = Field(default=None, max_length=20)
+    otp: str = Field(default="", max_length=12)
+    password: str = Field(default="", max_length=128)
+    confirm_password: str = Field(default="", max_length=128)
+
+    @field_validator("email", "phone_number", mode="before")
+    @classmethod
+    def _strip_identifier(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned if cleaned else None
+        return value
+
+    @field_validator("otp", mode="before")
+    @classmethod
+    def _strip_otp(cls, value: object) -> object:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+
+class ForgotPasswordResetResponse(BaseModel):
+    success: bool = True
+    message: str
+
+
 class OtpRequest(BaseModel):
     phone: str
 

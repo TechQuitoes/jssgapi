@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import HTTPException, status
 
 
@@ -9,8 +11,10 @@ class AppException(HTTPException):
         status_code: int,
         detail: str,
         error_code: str | None = None,
+        extra: dict[str, Any] | None = None,
     ):
         self.error_code = error_code
+        self.extra = extra or {}
         super().__init__(status_code=status_code, detail=detail)
 
 
@@ -111,4 +115,19 @@ class ServiceUnavailableException(AppException):
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=detail,
             error_code=error_code,
+        )
+
+
+class TooManyRequestsException(AppException):
+    def __init__(
+        self,
+        detail: str = "Too many requests",
+        error_code: str = "RATE_LIMITED",
+        extra: dict[str, Any] | None = None,
+    ):
+        super().__init__(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=detail,
+            error_code=error_code,
+            extra=extra,
         )

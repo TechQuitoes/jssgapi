@@ -414,7 +414,7 @@ async def list_members(
     # The post-holder listing is the member listing narrowed to administrator
     # roles and recognised post-holder designations, so the two never drift apart.
     if trustee_only:
-        stmt = stmt.where(post_holder_filter())
+        stmt = stmt.where(post_holder_filter(group_id=effective_group))
     if (designation or "").strip():
         stmt = stmt.where(designation_filter(designation.strip()))
     if scope.member_id is not None and scope.group_id is None:
@@ -543,7 +543,7 @@ async def create_member(body: MemberCreate, current_user: CurrentUser, db: DBSes
     )
     await db.flush()
     await invalidate_member_cache()
-    if "group_designation" in body.model_fields_set:
+    if group_ids or "group_designation" in body.model_fields_set:
         await invalidate_group_cache()
     return created(
         "Member created successfully",
@@ -774,7 +774,7 @@ async def update_member(
     )
     await db.flush()
     await invalidate_member_cache()
-    if "group_designation" in body.model_fields_set:
+    if group_selection_sent or "group_designation" in body.model_fields_set:
         await invalidate_group_cache()
     # `updated_at` is a server-side onupdate column, so it is expired after the
     # flush and reading it would trigger lazy IO outside the async context -

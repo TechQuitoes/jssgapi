@@ -108,7 +108,7 @@ async def _trustee_listing(
             if is_current
             else Member.membership_status != current
         )
-    stmt = stmt.where(post_holder_filter(resolved_role))
+    stmt = stmt.where(post_holder_filter(resolved_role, group_id=group_id))
     if (designation or "").strip():
         stmt = stmt.where(designation_filter(designation.strip()))
     if query:

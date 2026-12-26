@@ -183,13 +183,16 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @app.exception_handler(AppException)
 async def app_exception_handler(request: Request, exc: AppException):
     msg = _normalize_conflict_message(str(exc.detail))
+    content = error_response(
+        message=msg,
+        error_code=exc.error_code,
+        status_code=exc.status_code,
+    )["content"]
+    if getattr(exc, "extra", None):
+        content.update(exc.extra)
     return JSONResponse(
         status_code=exc.status_code,
-        content=error_response(
-            message=msg,
-            error_code=exc.error_code,
-            status_code=exc.status_code,
-        )["content"],
+        content=content,
     )
 
 
