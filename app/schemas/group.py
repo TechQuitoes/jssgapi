@@ -38,6 +38,7 @@ class SocialGroupCreate(BaseModel):
     logo_url: str | None = None
     status: str = "ACTIVE"
     is_active: bool = True
+    category: str | None = None
     location_id: UUID | None = None
     state: str
     city: str
@@ -108,6 +109,7 @@ class SocialGroupUpdate(BaseModel):
     logo_url: str | None = None
     status: str | None = None
     is_active: bool | None = None
+    category: str | None = None
     location_id: UUID | None = None
     state: str | None = None
     city: str | None = None
@@ -144,6 +146,7 @@ class SocialGroupOut(BaseModel):
     payment_qr_url: str | None = None
     status: str
     is_active: bool
+    category: str | None = None
     location_id: UUID | None = None
     # Login accounts assigned to administer this group. Empty for a group that has
     # no Group Admin yet, which is a valid state a SUPER_ADMIN must be able to see.

@@ -17,31 +17,59 @@ class UserRepository(BaseRepository[User]):
         super().__init__(session)
         self.session = session
 
+    async def get_by_id(self, instance_id: uuid.UUID) -> User | None:
+        result = await self.session.execute(
+            select(User).where(User.id == instance_id, User.is_deleted.is_(False))
+        )
+        return result.scalar_one_or_none()
+
+    async def list_all(self, limit: int = 100, offset: int = 0) -> list[User]:
+        result = await self.session.execute(
+            select(User)
+            .where(User.is_deleted.is_(False))
+            .order_by(User.created_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list(result.scalars().all())
+
     async def get_by_email(self, email: str) -> User | None:
-        result = await self.session.execute(select(User).where(User.email == email))
+        result = await self.session.execute(
+            select(User).where(User.email == email, User.is_deleted.is_(False))
+        )
         return result.scalar_one_or_none()
 
     async def get_by_phone(self, phone: str) -> User | None:
         result = await self.session.execute(
-            select(User).where(User.phone_number == phone)
+            select(User).where(User.phone_number == phone, User.is_deleted.is_(False))
         )
         return result.scalar_one_or_none()
 
     async def get_by_firebase_uid(self, firebase_uid: str) -> User | None:
         result = await self.session.execute(
-            select(User).where(User.firebase_uid == firebase_uid)
+            select(User).where(
+                User.firebase_uid == firebase_uid, User.is_deleted.is_(False)
+            )
         )
         return result.scalar_one_or_none()
 
     async def get_active_by_email(self, email: str) -> User | None:
         result = await self.session.execute(
-            select(User).where(User.email == email, User.is_active.is_(True))
+            select(User).where(
+                User.email == email,
+                User.is_active.is_(True),
+                User.is_deleted.is_(False),
+            )
         )
         return result.scalar_one_or_none()
 
     async def get_active_by_phone(self, phone: str) -> User | None:
         result = await self.session.execute(
-            select(User).where(User.phone_number == phone, User.is_active.is_(True))
+            select(User).where(
+                User.phone_number == phone,
+                User.is_active.is_(True),
+                User.is_deleted.is_(False),
+            )
         )
         return result.scalar_one_or_none()
 

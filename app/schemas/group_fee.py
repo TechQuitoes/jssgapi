@@ -104,6 +104,9 @@ class GroupPaymentHistoryItem(BaseModel):
     currency: str = "INR"
     status: str
     transaction_id: str | None = None
+    receipt_no: str | None = None
+    group_name: str | None = None
+    paid_by_name: str | None = None
     paid_at: datetime | None = None
     receipt_url: str | None = None
     payment_method: str | None = None

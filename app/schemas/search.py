@@ -11,6 +11,7 @@ from app.schemas.group_payment import GroupObligationOut
 from app.schemas.jain_tirth import JainTirthOut
 from app.schemas.member import MemberListItemOut
 from app.schemas.payment import ContributionHistoryItem
+from app.schemas.trustee import MemberTrusteeOut
 
 
 class SearchPagination(BaseModel):
@@ -72,6 +73,11 @@ class FeePaymentSearchSection(BaseModel):
     pagination: SearchPagination
 
 
+class TrusteeSearchSection(BaseModel):
+    items: list[MemberTrusteeOut]
+    pagination: SearchPagination
+
+
 class SearchData(BaseModel):
     members: MemberSearchSection | None = None
     groups: GroupSearchSection | None = None
@@ -80,6 +86,7 @@ class SearchData(BaseModel):
     advertisements: AdvertisementSearchSection | None = None
     contributions: ContributionSearchSection | None = None
     fee_payments: FeePaymentSearchSection | None = None
+    trustees: TrusteeSearchSection | None = None
 
 
 class SearchQuery(BaseModel):

@@ -117,6 +117,15 @@ class Member(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
         String(100), nullable=True
     )
 
+    # Precomputed normalized & phonetic search columns (maintained via ORM hooks & migrations)
+    search_latin: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_phonetic: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_compact_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    search_spouse_latin: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_spouse_phonetic: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_spouse_phone: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_phone_digits: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
     user: Mapped[User | None] = relationship(back_populates="member", lazy="selectin")
     group: Mapped[SocialGroup | None] = relationship(back_populates="members")
     group_memberships: Mapped[list[MemberGroupMembership]] = relationship(

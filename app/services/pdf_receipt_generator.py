@@ -162,7 +162,7 @@ class PDFReceiptGenerator:
             primary = HexColor("#7C2D12")       # Warm Maroon/Amber-Rust
             primary_dark = HexColor("#431407")
             accent_bg = HexColor("#FEF3C7")      # Warm Amber Light
-            title_text = "VOLUNTARY CONTRIBUTION RECEIPT"
+            title_text = "CONTRIBUTION RECEIPT"
             sub_title = "Charitable & Community Service Sahayog"
             sec_header = "DONOR DETAILS"
             ack_msg = (
@@ -316,14 +316,9 @@ class PDFReceiptGenerator:
         # ── 1. Header Banner ────────────────────────────────────────────────
         header_table_data = [
             [
-                Paragraph("JAIN SOCIAL GROUPS INT. FEDERATION", org_title_style),
+                Paragraph("Akhil Bhartiya Jain Shwetamber Social Groups Federation", org_title_style),
             ],
-            [
-                Paragraph("BANDHUTVA SE SEVA  •  SERVICE THROUGH BROTHERHOOD", org_tagline_style),
-            ],
-            [
-                Paragraph("Regd. Office: Federation House  |  www.jainsocialgroups.org", sub_title_style),
-            ],
+            
         ]
         header_table = Table(header_table_data, colWidths=[content_width])
         header_table.setStyle(

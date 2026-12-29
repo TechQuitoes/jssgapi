@@ -11,14 +11,18 @@ from app.models.jain_tirth import JainTirth
 from app.repositories.base_repository import BaseRepository
 from app.repositories.search_utils import (
     combine_token_search,
+    contains_variants,
+    exact_variants,
     ilike_contains,
-    ilike_exact,
     ilike_prefix,
-    ilike_word_prefix,
     like_patterns,
     phone_match_conditions,
+    phonetic_match_condition,
+    prefix_variants,
+    word_start_variants,
 )
 from app.utils.helpers import is_valid_uuid
+from app.utils.search_normalize import tokenize_search_query
 
 
 class JainTirthRepository(BaseRepository[JainTirth]):
@@ -40,56 +44,105 @@ class JainTirthRepository(BaseRepository[JainTirth]):
             select(SocialGroup.id).where(
                 SocialGroup.is_deleted.is_(False),
                 or_(
-                    ilike_contains(SocialGroup.name, contains),
-                    ilike_contains(SocialGroup.city, contains),
+                    contains_variants(SocialGroup.name, term),
+                    contains_variants(SocialGroup.name_hi, term),
+                    contains_variants(SocialGroup.city, term),
                     ilike_contains(SocialGroup.group_id, contains),
                 ),
             )
         )
         conds = [
-            ilike_contains(JainTirth.title, contains),
-            ilike_contains(JainTirth.description, contains),
-            ilike_contains(JainTirth.location, contains),
-            ilike_contains(JainTirth.city, contains),
-            ilike_contains(JainTirth.state, contains),
-            ilike_contains(JainTirth.contact_person_name_1, contains),
-            *phone_match_conditions(JainTirth.contact_person_phone_1, term),
-            ilike_contains(JainTirth.contact_person_name_2, contains),
-            *phone_match_conditions(JainTirth.contact_person_phone_2, term),
+            contains_variants(JainTirth.title, term),
+            contains_variants(JainTirth.description, term),
+            contains_variants(JainTirth.location, term),
+            contains_variants(JainTirth.city, term),
+            contains_variants(JainTirth.state, term),
+            contains_variants(JainTirth.search_latin, term),
+            contains_variants(JainTirth.contact_person_name_1, term),
+            *phone_match_conditions(JainTirth.contact_person_phone_1, term, min_digits=3),
+            contains_variants(JainTirth.contact_person_name_2, term),
+            *phone_match_conditions(JainTirth.contact_person_phone_2, term, min_digits=3),
             ilike_contains(JainTirth.website_url, contains),
             ilike_prefix(cast(JainTirth.id, String), prefix),
             group_match,
         ]
+        ph = phonetic_match_condition(JainTirth.search_phonetic, term)
+        if ph is not None:
+            conds.append(ph)
         if is_valid_uuid(term):
             conds.append(JainTirth.id == UUID(term))
         return or_(*conds)
 
+    @staticmethod
+    def _tirth_token_score(term: str):
+        _, _, contains, _ = like_patterns(term)
+        shorter_title = 40 - func.least(func.length(func.coalesce(JainTirth.title, "")), 40)
+        cases = [
+            # 1. title prefix (+ shorter title & exact bonus)
+            (exact_variants(JainTirth.title, term), 11000 + shorter_title),
+            (prefix_variants(JainTirth.title, term), 10000 + shorter_title),
+            # 2. title word-start
+            (word_start_variants(JainTirth.title, term), 9000 + shorter_title),
+            # 3. location / city / state prefix -> word-start
+            (
+                or_(
+                    prefix_variants(JainTirth.location, term),
+                    prefix_variants(JainTirth.city, term),
+                    prefix_variants(JainTirth.state, term),
+                ),
+                8200,
+            ),
+            (
+                or_(
+                    word_start_variants(JainTirth.location, term),
+                    word_start_variants(JainTirth.city, term),
+                    word_start_variants(JainTirth.state, term),
+                ),
+                8000,
+            ),
+            # 4. title substring
+            (contains_variants(JainTirth.title, term), 7000),
+            # 5. location / city / state substring
+            (
+                or_(
+                    contains_variants(JainTirth.location, term),
+                    contains_variants(JainTirth.city, term),
+                    contains_variants(JainTirth.state, term),
+                ),
+                6000,
+            ),
+            # 6. description substring (+ contacts/latin)
+            (
+                or_(
+                    contains_variants(JainTirth.description, term),
+                    contains_variants(JainTirth.search_latin, term),
+                    ilike_contains(JainTirth.contact_person_name_1, contains),
+                    ilike_contains(JainTirth.contact_person_name_2, contains),
+                ),
+                5000,
+            ),
+        ]
+        # 7. Phonetic fallback on title, location
+        ph = phonetic_match_condition(JainTirth.search_phonetic, term)
+        if ph is not None:
+            cases.append((ph, 2000))
+        return case(*cases, else_=100)
+
     @classmethod
     def _build_search_expressions(cls, query: str):
-        clean_q = query.strip()
-        if not clean_q:
+        tokens = tokenize_search_query(query)
+        if not tokens:
             return None, None
-        escaped, prefix, contains, word_prefix = like_patterns(clean_q)
-        tokens = [t for t in clean_q.split() if t]
+        clean_q = " ".join(tokens)
         where_cond = combine_token_search(
             cls._tirth_term_condition(clean_q),
             tokens,
             cls._tirth_term_condition,
         )
-        rank_expr = case(
-            (ilike_exact(JainTirth.title, escaped), 1),
-            (ilike_prefix(JainTirth.title, prefix), 2),
-            (ilike_word_prefix(JainTirth.title, word_prefix), 3),
-            (ilike_prefix(JainTirth.city, prefix), 4),
-            (ilike_prefix(JainTirth.state, prefix), 5),
-            (ilike_prefix(JainTirth.location, prefix), 5),
-            (ilike_contains(JainTirth.title, contains), 6),
-            (ilike_contains(JainTirth.city, contains), 7),
-            (ilike_contains(JainTirth.state, contains), 8),
-            (ilike_contains(JainTirth.location, contains), 9),
-            (ilike_contains(JainTirth.contact_person_name_1, contains), 10),
-            (ilike_contains(JainTirth.contact_person_name_2, contains), 10),
-            else_=20,
+        rank_expr = sum((cls._tirth_token_score(t) for t in tokens[:6]), 0) + case(
+            (exact_variants(JainTirth.title, clean_q), 4000),
+            (prefix_variants(JainTirth.title, clean_q), 2000),
+            else_=0,
         )
         return where_cond, rank_expr
 
@@ -161,9 +214,9 @@ class JainTirthRepository(BaseRepository[JainTirth]):
         ).scalar_one()
 
         if rank_expr is not None:
-            stmt = stmt.order_by(rank_expr.asc(), JainTirth.title.asc())
+            stmt = stmt.order_by(rank_expr.desc(), JainTirth.title.asc(), JainTirth.id.asc())
         else:
-            stmt = stmt.order_by(JainTirth.title.asc())
+            stmt = stmt.order_by(JainTirth.title.asc(), JainTirth.id.asc())
 
         result = await self.session.execute(stmt.limit(limit).offset(offset))
         return list(result.scalars().all()), int(total)
@@ -189,12 +242,16 @@ class JainTirthRepository(BaseRepository[JainTirth]):
                 public_only=public_only,
             )
         )
+        if search and search.strip():
+            _, rank_expr = self._build_search_expressions(search)
+            if rank_expr is not None:
+                return stmt.order_by(rank_expr.desc(), JainTirth.title.asc(), JainTirth.id.asc())
         ordering = (
             JainTirth.created_at.asc()
             if order == "asc"
             else JainTirth.created_at.desc()
         )
-        return stmt.order_by(ordering)
+        return stmt.order_by(ordering, JainTirth.id.asc())
 
     async def list_filtered(
         self,

@@ -482,7 +482,7 @@ def test_photo_upload_validates_the_slot_and_the_session(client, auth, storage):
     ).status_code in (400, 422)
 
 
-def test_delete_member_hides_it_and_removes_its_photos(client, auth, storage, _engine):
+def test_delete_member_hard_deletes_row_and_removes_its_photos(client, auth, storage, _engine):
     member = _create_member(client, auth)
     response = client.post(
         f"/api/v1/members/{member['id']}/photo/member",
@@ -495,11 +495,23 @@ def test_delete_member_hides_it_and_removes_its_photos(client, auth, storage, _e
 
     response = client.delete(f"/api/v1/members/{member['id']}", headers=auth)
     assert response.status_code == 200, response.text
-    # The stored photo goes with the member.
+    # The stored photo, media rows, and member row are all permanently removed.
     assert object_key not in storage.objects
-    row = _member_row(_engine, member["id"])
-    assert row.is_deleted is True
-    assert row.profile_photo_r2_object_key is None
+    with Session(_engine) as session:
+        assert (
+            session.execute(
+                select(Member.id).where(Member.id == member["id"])
+            ).scalar_one_or_none()
+            is None
+        )
+        assert (
+            session.execute(
+                select(Media.id).where(
+                    Media.owner_type == "member", Media.owner_id == member["id"]
+                )
+            ).scalar_one_or_none()
+            is None
+        )
     assert _live_media_keys(_engine, member["id"]) == []
 
     # ...and the member is gone from reads.

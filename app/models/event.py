@@ -24,6 +24,7 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     title_hi: Mapped[str | None] = mapped_column(String(255), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    description_hi: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The date and time are local wall-clock values, exactly as the host wrote
     # them down ("25/12/2026", "18:30"). ``starts_at`` is the instant they
     # refer to and is derived from them, so there is a single moment to sort
@@ -42,7 +43,10 @@ class Event(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
         DateTime(timezone=True), nullable=True
     )
     venue_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    venue_name_hi: Mapped[str | None] = mapped_column(String(255), nullable=True)
     venue_address: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_latin: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_phonetic: Mapped[str | None] = mapped_column(Text, nullable=True)
     cover_image_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     cover_image_thumb_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The storage key of the cover object, so a replacement can delete the

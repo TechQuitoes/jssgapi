@@ -11,7 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 
 from app.core.permissions import Permission
-from app.core.responses import ok
+from app.core.responses import ok, paginated
 from app.dependencies import CurrentUser, DBSession, require_permission
 
 router = APIRouter(prefix="/groups", tags=["Group Fee Payments"])
@@ -51,20 +51,20 @@ async def get_group_payment_history(
     group_id: UUID,
     db: DBSession,
     current_user: CurrentUser,
+    search: str | None = Query(default=None, max_length=200),
+    q: str | None = Query(default=None, max_length=200),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ):
-    """Return list of past successful fee payments for a group.
-
-    Includes financial year, date, amount, Razorpay transaction ID,
-    and receipt URL for each payment.
-    """
+    """Return paginated list of past successful fee payments for a group with optional search."""
     from app.services.payment_service import PaymentService
 
+    effective_search = search if search is not None else q
     service = PaymentService(db)
-    items = await service.get_group_payment_history(
+    items, pagination = await service.list_group_payment_history(
         group_id=group_id,
-        limit=page_size,
-        offset=(page - 1) * page_size,
+        search=effective_search,
+        page=page,
+        page_size=page_size,
     )
-    return ok("Group payment history fetched successfully", items)
+    return paginated("Group payment history fetched successfully", items, pagination)

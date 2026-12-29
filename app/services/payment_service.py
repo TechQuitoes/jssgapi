@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import Integer, String, and_, case, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -1788,44 +1788,146 @@ class PaymentService:
         )
         return response.model_dump(mode="json")
 
-    async def get_group_payment_history(
+    @staticmethod
+    def _build_annual_fee_search_condition(search: str):
+        """Build multi-token AND search across all annual fee payment history fields."""
+        from app.repositories.search_utils import (
+            combine_token_search,
+            contains_variants,
+            ilike_contains,
+            like_patterns,
+        )
+        from app.utils.search_normalize import tokenize_search_query
+
+        tokens = tokenize_search_query(search)
+        if not tokens:
+            return None
+
+        def _term_cond(term: str):
+            _, _, contains, _ = like_patterns(term)
+            amount_str = cast(Payment.amount, String)
+            amount_int_str = cast(cast(Payment.amount, Integer), String)
+            paid_at_ist = func.timezone("Asia/Kolkata", Payment.paid_at)
+            paid_at_utc = Payment.paid_at
+            paid_year = func.extract("year", paid_at_ist).cast(Integer)
+            paid_month = func.extract("month", paid_at_ist).cast(Integer)
+            derived_fy = case(
+                (
+                    paid_month >= 4,
+                    func.concat(cast(paid_year, String), "-", cast(paid_year + 1, String)),
+                ),
+                else_=func.concat(cast(paid_year - 1, String), "-", cast(paid_year, String)),
+            )
+            return or_(
+                ilike_contains(Payment.order_id, contains),
+                ilike_contains(Payment.provider_reference, contains),
+                ilike_contains(amount_str, contains),
+                ilike_contains(amount_int_str, contains),
+                ilike_contains(func.to_char(paid_at_ist, "DD/MM/YYYY"), contains),
+                ilike_contains(func.to_char(paid_at_ist, "YYYY-MM-DD"), contains),
+                ilike_contains(func.to_char(paid_at_utc, "DD/MM/YYYY"), contains),
+                ilike_contains(func.to_char(paid_at_utc, "YYYY-MM-DD"), contains),
+                ilike_contains(derived_fy, contains),
+                Payment.group_id.in_(
+                    select(SocialGroup.id).where(
+                        SocialGroup.is_deleted.is_(False),
+                        or_(
+                            contains_variants(SocialGroup.name, term),
+                            contains_variants(SocialGroup.name_hi, term),
+                            ilike_contains(SocialGroup.group_id, contains),
+                        ),
+                    )
+                ),
+                Payment.obligation_id.in_(
+                    select(GroupPaymentObligation.id).where(
+                        or_(
+                            ilike_contains(GroupPaymentObligation.billing_period, contains),
+                            contains_variants(GroupPaymentObligation.group_name, term),
+                        )
+                    )
+                ),
+                Payment.fee_id.in_(
+                    select(Fee.id).where(ilike_contains(Fee.financial_year, contains))
+                ),
+                Payment.created_by.in_(
+                    select(User.id).where(contains_variants(User.full_name, term))
+                ),
+                select(Receipt.id)
+                .where(
+                    Receipt.payment_id == Payment.id,
+                    or_(
+                        ilike_contains(Receipt.receipt_number, contains),
+                        ilike_contains(Receipt.financial_year, contains),
+                        contains_variants(Receipt.group_name, term),
+                        contains_variants(Receipt.payer_name, term),
+                    ),
+                )
+                .exists(),
+                select(PaymentTransaction.id)
+                .where(
+                    PaymentTransaction.payment_id == Payment.id,
+                    or_(
+                        ilike_contains(PaymentTransaction.payment_method, contains),
+                        ilike_contains(PaymentTransaction.provider_transaction_id, contains),
+                        ilike_contains(PaymentTransaction.razorpay_payment_id, contains),
+                    ),
+                )
+                .exists(),
+            )
+
+        clean_q = " ".join(tokens)
+        return combine_token_search(_term_cond(clean_q), tokens, _term_cond)
+
+    async def list_group_payment_history(
         self,
         group_id: uuid.UUID,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> list[dict[str, Any]]:
-        """Return list of past successful fee payments for a group.
-
-        Used by GET /groups/{group_id}/payments in the Flutter app.
-        """
+        *,
+        search: str | None = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Return paginated past successful fee payments for a group with optional keyword search."""
         from app.schemas.group_fee import GroupPaymentHistoryItem
 
-        # Fetch only Annual Group Fee successful payments for this group
-        # (strictly exclude MEMBER_CONTRIBUTION and ADVERTISEMENT workflows)
-        stmt = (
-            select(Payment)
-            .where(
-                Payment.group_id == group_id,
-                Payment.status == PaymentStatus.SUCCESS.value,
-                or_(
-                    Payment.obligation_id.isnot(None),
-                    Payment.workflow.in_(
-                        [
-                            PaymentWorkflow.SUPER_ADMIN_CHECKOUT.value,
-                            PaymentWorkflow.GROUP_ADMIN_PAYMENT_LINK.value,
-                        ]
-                    ),
+        stmt = select(Payment).where(
+            Payment.group_id == group_id,
+            Payment.status == PaymentStatus.SUCCESS.value,
+            or_(
+                Payment.obligation_id.isnot(None),
+                Payment.workflow.in_(
+                    [
+                        PaymentWorkflow.SUPER_ADMIN_CHECKOUT.value,
+                        PaymentWorkflow.GROUP_ADMIN_PAYMENT_LINK.value,
+                    ]
                 ),
+            ),
+        )
+        if search and search.strip():
+            cond = self._build_annual_fee_search_condition(search)
+            if cond is not None:
+                stmt = stmt.where(cond)
+
+        total = (
+            await self.session.execute(select(func.count()).select_from(stmt.subquery()))
+        ).scalar_one()
+
+        offset = (page - 1) * page_size
+        result = await self.session.execute(
+            stmt.options(
+                selectinload(Payment.group),
+                selectinload(Payment.obligation),
+                selectinload(Payment.fee),
             )
-            .order_by(Payment.paid_at.desc())
-            .limit(limit)
+            .order_by(Payment.paid_at.desc().nullslast(), Payment.created_at.desc(), Payment.id.asc())
+            .limit(page_size)
             .offset(offset)
         )
-        result = await self.session.execute(stmt)
         payments = list(result.scalars().all())
 
         payment_ids = [p.id for p in payments]
         receipt_map: dict[uuid.UUID, Receipt] = {}
+        method_map: dict[uuid.UUID, str] = {}
+        user_map: dict[uuid.UUID, str] = {}
         if payment_ids:
             rc_res = await self.session.execute(
                 select(Receipt).where(Receipt.payment_id.in_(payment_ids))
@@ -1833,43 +1935,50 @@ class PaymentService:
             for r in rc_res.scalars().all():
                 receipt_map[r.payment_id] = r
 
+            tx_res = await self.session.execute(
+                select(PaymentTransaction.payment_id, PaymentTransaction.payment_method)
+                .where(
+                    PaymentTransaction.payment_id.in_(payment_ids),
+                    PaymentTransaction.status == PaymentStatus.SUCCESS.value,
+                )
+                .order_by(PaymentTransaction.created_at.desc())
+            )
+            for pid, m in tx_res.all():
+                if pid not in method_map and m:
+                    method_map[pid] = m
+
+            creator_ids = list({p.created_by for p in payments if p.created_by})
+            if creator_ids:
+                u_res = await self.session.execute(
+                    select(User.id, User.full_name).where(User.id.in_(creator_ids))
+                )
+                for uid, uname in u_res.all():
+                    if uname:
+                        user_map[uid] = uname
+
         items: list[dict[str, Any]] = []
         for p in payments:
-            # Try to get financial year from linked obligation or fee
-            fy = ""
-            if p.obligation_id:
-                obl_result = await self.session.execute(
-                    select(GroupPaymentObligation.billing_period).where(
-                        GroupPaymentObligation.id == p.obligation_id
-                    )
-                )
-                row = obl_result.scalar_one_or_none()
-                if row:
-                    fy = row
-            if not fy and p.fee_id:
-                fee_result = await self.session.execute(
-                    select(Fee.financial_year).where(Fee.id == p.fee_id)
-                )
-                row = fee_result.scalar_one_or_none()
-                if row:
-                    fy = row
-            if not fy:
-                fy = financial_year_for(p.paid_at) if p.paid_at else financial_year_for()
-
-            # Get payment method from latest transaction
-            tx_result = await self.session.execute(
-                select(PaymentTransaction.payment_method).where(
-                    PaymentTransaction.payment_id == p.id,
-                    PaymentTransaction.status == PaymentStatus.SUCCESS.value,
-                ).order_by(PaymentTransaction.created_at.desc()).limit(1)
-            )
-            method = tx_result.scalar_one_or_none()
-
             receipt = receipt_map.get(p.id)
-            receipt_url = receipt.download_url if receipt else (
-                f"{settings.public_base_url.rstrip('/')}/api/v1/payments/{p.id}/receipt/download"
+            fy = (
+                (receipt.financial_year if receipt else None)
+                or (p.obligation.billing_period if p.obligation else None)
+                or (p.fee.financial_year if p.fee else None)
+                or (financial_year_for(p.paid_at) if p.paid_at else financial_year_for())
             )
-
+            group_name = (
+                (p.group.name if p.group else None)
+                or (p.obligation.group_name if p.obligation else None)
+                or (receipt.group_name if receipt else None)
+            )
+            paid_by_name = (
+                (user_map.get(p.created_by) if p.created_by else None)
+                or (receipt.payer_name if receipt else None)
+            )
+            receipt_url = (
+                receipt.download_url
+                if receipt
+                else f"{settings.public_base_url.rstrip('/')}/api/v1/payments/{p.id}/receipt/download"
+            )
             item = GroupPaymentHistoryItem(
                 payment_id=p.id,
                 financial_year=fy,
@@ -1877,13 +1986,36 @@ class PaymentService:
                 currency=p.currency,
                 status=p.status,
                 transaction_id=p.provider_reference,
+                receipt_no=receipt.receipt_number if receipt else None,
+                group_name=group_name,
+                paid_by_name=paid_by_name,
                 paid_at=p.paid_at,
                 receipt_url=receipt_url,
-                payment_method=method,
+                payment_method=method_map.get(p.id),
                 created_at=p.created_at,
             )
             items.append(item.model_dump(mode="json"))
 
+        total_pages = (int(total) + page_size - 1) // page_size if total > 0 else 0
+        pagination = {
+            "page": page,
+            "page_size": page_size,
+            "total": int(total),
+            "total_pages": total_pages,
+        }
+        return items, pagination
+
+    async def get_group_payment_history(
+        self,
+        group_id: uuid.UUID,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Return list of past successful fee payments for a group."""
+        page = (offset // max(limit, 1)) + 1
+        items, _ = await self.list_group_payment_history(
+            group_id=group_id, page=page, page_size=limit
+        )
         return items
 
     async def verify(
@@ -2905,28 +3037,9 @@ class PaymentService:
             )
 
         if search and search.strip():
-            _, _, contains, _ = like_patterns(search.strip())
-            stmt = stmt.where(
-                or_(
-                    ilike_contains(Payment.order_id, contains),
-                    ilike_contains(Payment.provider_reference, contains),
-                    Payment.group_id.in_(
-                        select(SocialGroup.id).where(
-                            SocialGroup.is_deleted.is_(False),
-                            or_(
-                                ilike_contains(SocialGroup.name, contains),
-                                ilike_contains(SocialGroup.group_id, contains),
-                            ),
-                        )
-                    ),
-                    select(Receipt.id)
-                    .where(
-                        Receipt.payment_id == Payment.id,
-                        ilike_contains(Receipt.receipt_number, contains),
-                    )
-                    .exists(),
-                )
-            )
+            cond = self._build_annual_fee_search_condition(search)
+            if cond is not None:
+                stmt = stmt.where(cond)
 
         total = (await self.session.execute(select(func.count()).select_from(stmt.subquery()))).scalar_one()
         offset = (page - 1) * page_size

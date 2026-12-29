@@ -60,19 +60,8 @@ async def _trustee_listing(
     page: int = 1,
     page_size: int = 20,
 ):
-    """The trustees/post holders of the directory, derived from the members.
-
-    A member qualifies when their linked login account carries ``GROUP_ADMIN``
-    or ``SUPER_ADMIN``, or when their group designation is one of the recognised
-    post-holder offices (President, Secretary, Treasurer, ...). The member's own
-    group decides which group's post holder they are, so a SUPER_ADMIN is a post
-    holder of the group they were added to, not of every group. Nothing is
-    duplicated: the item is the member, and a member that loses the role or the
-    designation simply drops out of the listing.
-    """
-    scope = await get_access_scope(db, current_user)
-    if group_id is not None and not scope.unrestricted and group_id != scope.group_id:
-        raise ForbiddenException("Operation is limited to your own group")
+    """The trustees/post holders of the directory, derived from the members."""
+    caller_role = resolve_role_name(current_user.role.name) if current_user.role else None
 
     resolved_role: RoleName | None = None
     if (role or "").strip():
@@ -82,53 +71,23 @@ async def _trustee_listing(
                 "Role must be one of: GROUP_ADMIN, SUPER_ADMIN"
             )
 
-    stmt = (
-        select(Member)
-        .where(Member.is_deleted.is_(False))
-        .options(*MEMBER_PROFILE_LOADS)
-    )
-    # OLD SCOPE RESTRICTION (commented out - restored if needed):
-    # The trustees of a group are read group-scoped, exactly like the board:
-    # a GROUP_ADMIN sees only the trustees of its own group.
-    # effective_group = group_id if scope.unrestricted else scope.group_id
-    # if effective_group is not None:
-    #     stmt = stmt.where(member_group_filter(effective_group))
-    # if scope.member_id is not None and scope.group_id is None:
-    #     stmt = stmt.where(Member.id == scope.member_id)
+    effective_is_current = is_current
+    if effective_is_current is None and caller_role == RoleName.MEMBER:
+        # Never leak unapproved/pending members to regular MEMBER callers
+        effective_is_current = True
 
-    # All roles see all trustees/post holders (Super Admin view for everyone).
-    # Only filter by group_id when explicitly passed as a query param.
-    if group_id is not None:
-        stmt = stmt.where(member_group_filter(group_id))
-    if is_current is not None:
-        # A current trustee is an approved member; the rest are still pending.
-        current = MemberStatus.APPROVED.value
-        stmt = stmt.where(
-            Member.membership_status == current
-            if is_current
-            else Member.membership_status != current
-        )
-    stmt = stmt.where(post_holder_filter(resolved_role, group_id=group_id))
-    if (designation or "").strip():
-        stmt = stmt.where(designation_filter(designation.strip()))
-    if query:
-        needle = f"%{query.strip()}%"
-        stmt = stmt.where(
-            or_(
-                Member.first_name.ilike(needle),
-                Member.last_name.ilike(needle),
-                Member.membership_number.ilike(needle),
-                Member.profile_data["group_designation"].astext.ilike(needle),
-            )
-        )
-    total = (
-        await db.execute(select(func.count()).select_from(stmt.subquery()))
-    ).scalar_one()
-    result = await db.execute(
-        stmt.order_by(Member.first_name).limit(page_size).offset((page - 1) * page_size)
+    items, total = await MemberRepository(db).trustees_search_detailed(
+        query,
+        group_id=group_id,
+        match_any_group=False,
+        is_current=effective_is_current,
+        role=resolved_role,
+        designation=designation,
+        limit=page_size,
+        offset=(page - 1) * page_size,
     )
-    items = list(result.scalars().all())
     profiles = ProfileService(db)
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
     return paginated(
         "Trustees fetched successfully",
         [_member_trustee_out(i, profiles) for i in items],
@@ -136,7 +95,7 @@ async def _trustee_listing(
             "page": page,
             "page_size": page_size,
             "total": total,
-            "total_pages": (total + page_size - 1) // page_size,
+            "total_pages": total_pages,
         },
     )
 
@@ -163,21 +122,14 @@ async def list_trustees(
         description="Only the trustees holding this exact designation "
         "(case-insensitive).",
     ),
+    search: str | None = Query(default=None, max_length=200),
     query: str | None = Query(default=None, max_length=200),
+    q: str | None = Query(default=None, max_length=200),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ):
-    """The trustees/post holders of the directory.
-
-    A member qualifies when their linked login account carries ``GROUP_ADMIN``
-    or ``SUPER_ADMIN``, or when their group designation is one of the recognised
-    post-holder offices (President, Secretary, Treasurer, ...). The member's own
-    group decides which group's post holder they are, so a SUPER_ADMIN is a post
-    holder of the group they were added to, not of every group.
-
-    The board seats kept in the ``trustees`` table are still served by
-    ``GET /trustees/board``.
-    """
+    """The trustees/post holders of the directory."""
+    effective_query = search if search is not None else (query if query is not None else q)
     return await _trustee_listing(
         db,
         current_user,
@@ -185,7 +137,7 @@ async def list_trustees(
         is_current=is_current,
         role=role,
         designation=designation,
-        query=query,
+        query=effective_query,
         page=page,
         page_size=page_size,
     )
@@ -209,11 +161,14 @@ async def list_member_trustees(
         description="Only the trustees holding this exact designation "
         "(case-insensitive).",
     ),
+    search: str | None = Query(default=None, max_length=200),
     query: str | None = Query(default=None, max_length=200),
+    q: str | None = Query(default=None, max_length=200),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ):
     """The same trustee listing as ``GET /trustees``, under its own name."""
+    effective_query = search if search is not None else (query if query is not None else q)
     return await _trustee_listing(
         db,
         current_user,
@@ -221,7 +176,7 @@ async def list_member_trustees(
         is_current=is_current,
         role=role,
         designation=designation,
-        query=query,
+        query=effective_query,
         page=page,
         page_size=page_size,
     )

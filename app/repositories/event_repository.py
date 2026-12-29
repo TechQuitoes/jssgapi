@@ -5,6 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import Select, String, and_, case, cast, func, or_, select
+from sqlalchemy.orm import aliased
 
 from app.core.constants import EventTimeFrame, EventType
 from app.models.event import Event
@@ -14,14 +15,18 @@ from app.models.location import Location
 from app.repositories.base_repository import BaseRepository
 from app.repositories.search_utils import (
     combine_token_search,
+    contains_variants,
+    exact_variants,
     ilike_contains,
-    ilike_exact,
     ilike_prefix,
-    ilike_word_prefix,
     like_patterns,
     phone_match_conditions,
+    phonetic_match_condition,
+    prefix_variants,
+    word_start_variants,
 )
 from app.utils.helpers import is_valid_uuid
+from app.utils.search_normalize import tokenize_search_query
 
 
 class EventRepository(BaseRepository[Event]):
@@ -45,13 +50,16 @@ class EventRepository(BaseRepository[Event]):
     @staticmethod
     def _event_term_condition(term: str):
         _, prefix, contains, _ = like_patterns(term)
+        loc_sub = aliased(Location)
         location_match = Event.location_id.in_(
-            select(Location.id).where(
+            select(loc_sub.id).where(
                 or_(
-                    ilike_contains(Location.name, contains),
-                    ilike_contains(Location.city, contains),
-                    ilike_contains(Location.area, contains),
-                    ilike_contains(Location.state, contains),
+                    contains_variants(loc_sub.name, term),
+                    contains_variants(loc_sub.name_hi, term),
+                    contains_variants(loc_sub.city, term),
+                    contains_variants(loc_sub.area, term),
+                    contains_variants(loc_sub.state, term),
+                    contains_variants(loc_sub.search_latin, term),
                 )
             )
         )
@@ -60,8 +68,9 @@ class EventRepository(BaseRepository[Event]):
                 select(SocialGroup.id).where(
                     SocialGroup.is_deleted.is_(False),
                     or_(
-                        ilike_contains(SocialGroup.name, contains),
-                        ilike_contains(SocialGroup.city, contains),
+                        contains_variants(SocialGroup.name, term),
+                        contains_variants(SocialGroup.name_hi, term),
+                        contains_variants(SocialGroup.city, term),
                         ilike_contains(SocialGroup.group_id, contains),
                     ),
                 )
@@ -71,8 +80,9 @@ class EventRepository(BaseRepository[Event]):
                     and_(
                         SocialGroup.is_deleted.is_(False),
                         or_(
-                            ilike_contains(SocialGroup.name, contains),
-                            ilike_contains(SocialGroup.city, contains),
+                            contains_variants(SocialGroup.name, term),
+                            contains_variants(SocialGroup.name_hi, term),
+                            contains_variants(SocialGroup.city, term),
                             ilike_contains(SocialGroup.group_id, contains),
                         ),
                     )
@@ -80,48 +90,187 @@ class EventRepository(BaseRepository[Event]):
             ),
         )
         conds = [
-            ilike_contains(Event.title, contains),
-            ilike_contains(Event.title_hi, contains),
-            ilike_contains(Event.description, contains),
-            ilike_contains(Event.venue_name, contains),
-            ilike_contains(Event.venue_address, contains),
-            ilike_contains(Event.event_type, contains),
-            ilike_contains(Event.event_type_other, contains),
-            ilike_contains(Event.host_name, contains),
-            *phone_match_conditions(Event.host_contact_number, term),
+            contains_variants(Event.title, term),
+            contains_variants(Event.title_hi, term),
+            contains_variants(Event.description, term),
+            contains_variants(Event.description_hi, term),
+            contains_variants(Event.venue_name, term),
+            contains_variants(Event.venue_name_hi, term),
+            contains_variants(Event.venue_address, term),
+            contains_variants(Event.event_type, term),
+            contains_variants(Event.event_type_other, term),
+            contains_variants(Event.host_name, term),
+            contains_variants(Event.search_latin, term),
+            *phone_match_conditions(Event.host_contact_number, term, min_digits=3),
             ilike_prefix(cast(Event.id, String), prefix),
             location_match,
             group_match,
         ]
+        ph_ev = phonetic_match_condition(Event.search_phonetic, term)
+        if ph_ev is not None:
+            conds.append(ph_ev)
+        ph_loc = phonetic_match_condition(loc_sub.search_phonetic, term)
+        if ph_loc is not None:
+            conds.append(Event.location_id.in_(select(loc_sub.id).where(ph_loc)))
         if is_valid_uuid(term):
             conds.append(Event.id == UUID(term))
         return or_(*conds)
 
+    @staticmethod
+    def _event_token_score(term: str):
+        loc_sub = aliased(Location)
+        loc_prefix = Event.location_id.in_(
+            select(loc_sub.id).where(
+                or_(
+                    prefix_variants(loc_sub.name, term),
+                    prefix_variants(loc_sub.name_hi, term),
+                    prefix_variants(loc_sub.city, term),
+                )
+            )
+        )
+        loc_word = Event.location_id.in_(
+            select(loc_sub.id).where(
+                or_(
+                    word_start_variants(loc_sub.name, term),
+                    word_start_variants(loc_sub.name_hi, term),
+                    word_start_variants(loc_sub.city, term),
+                )
+            )
+        )
+        loc_sub_match = Event.location_id.in_(
+            select(loc_sub.id).where(
+                or_(
+                    contains_variants(loc_sub.name, term),
+                    contains_variants(loc_sub.name_hi, term),
+                    contains_variants(loc_sub.city, term),
+                    contains_variants(loc_sub.area, term),
+                )
+            )
+        )
+        shorter_title = 40 - func.least(func.length(func.coalesce(Event.title, "")), 40)
+
+        cases = [
+            # 1. title (EN & HI) prefix (+ shorter title & exact bonus)
+            (
+                or_(
+                    exact_variants(Event.title, term),
+                    exact_variants(Event.title_hi, term),
+                ),
+                11000 + shorter_title,
+            ),
+            (
+                or_(
+                    prefix_variants(Event.title, term),
+                    prefix_variants(Event.title_hi, term),
+                ),
+                10000 + shorter_title,
+            ),
+            # 2. title (EN & HI) word-start
+            (
+                or_(
+                    word_start_variants(Event.title, term),
+                    word_start_variants(Event.title_hi, term),
+                ),
+                9000 + shorter_title,
+            ),
+            # 3. location / venue_name (EN & HI) prefix -> word-start
+            (
+                or_(
+                    prefix_variants(Event.venue_name, term),
+                    prefix_variants(Event.venue_name_hi, term),
+                    prefix_variants(Event.venue_address, term),
+                    loc_prefix,
+                ),
+                8200,
+            ),
+            (
+                or_(
+                    word_start_variants(Event.venue_name, term),
+                    word_start_variants(Event.venue_name_hi, term),
+                    word_start_variants(Event.venue_address, term),
+                    loc_word,
+                ),
+                8000,
+            ),
+            # 4. tag / event_type prefix -> word-start
+            (
+                or_(
+                    prefix_variants(Event.event_type, term),
+                    prefix_variants(Event.event_type_other, term),
+                ),
+                7200,
+            ),
+            (
+                or_(
+                    word_start_variants(Event.event_type, term),
+                    word_start_variants(Event.event_type_other, term),
+                ),
+                7000,
+            ),
+            # 5. title substring
+            (
+                or_(
+                    contains_variants(Event.title, term),
+                    contains_variants(Event.title_hi, term),
+                ),
+                6000,
+            ),
+            # 6. location / venue_name substring
+            (
+                or_(
+                    contains_variants(Event.venue_name, term),
+                    contains_variants(Event.venue_name_hi, term),
+                    contains_variants(Event.venue_address, term),
+                    loc_sub_match,
+                ),
+                5000,
+            ),
+            # 7. tag / event_type substring (+ description / host / latin)
+            (
+                or_(
+                    contains_variants(Event.event_type, term),
+                    contains_variants(Event.event_type_other, term),
+                ),
+                4500,
+            ),
+            (
+                or_(
+                    contains_variants(Event.description, term),
+                    contains_variants(Event.description_hi, term),
+                    contains_variants(Event.host_name, term),
+                    contains_variants(Event.search_latin, term),
+                ),
+                4000,
+            ),
+        ]
+        # 8. Phonetic fallback on title, location (token len >= 3, phonetic len >= 2)
+        ph_conds = []
+        ph_ev = phonetic_match_condition(Event.search_phonetic, term)
+        if ph_ev is not None:
+            ph_conds.append(ph_ev)
+        ph_loc = phonetic_match_condition(loc_sub.search_phonetic, term)
+        if ph_loc is not None:
+            ph_conds.append(Event.location_id.in_(select(loc_sub.id).where(ph_loc)))
+        if ph_conds:
+            cases.append((or_(*ph_conds), 2000))
+        return case(*cases, else_=100)
+
     @classmethod
     def _build_search_expressions(cls, query: str):
-        clean_q = query.strip()
-        if not clean_q:
+        tokens = tokenize_search_query(query)
+        if not tokens:
             return None, None
-        escaped, prefix, contains, word_prefix = like_patterns(clean_q)
-        tokens = [t for t in clean_q.split() if t]
+        clean_q = " ".join(tokens)
         where_cond = combine_token_search(
             cls._event_term_condition(clean_q),
             tokens,
             cls._event_term_condition,
         )
-        rank_expr = case(
-            (ilike_exact(Event.title, escaped), 1),
-            (ilike_prefix(Event.title, prefix), 2),
-            (ilike_word_prefix(Event.title, word_prefix), 3),
-            (ilike_prefix(Event.venue_name, prefix), 4),
-            (ilike_prefix(Event.event_type, prefix), 5),
-            (ilike_prefix(Event.event_type_other, prefix), 5),
-            (ilike_prefix(Event.host_name, prefix), 6),
-            (ilike_contains(Event.title, contains), 7),
-            (ilike_contains(Event.venue_name, contains), 8),
-            (ilike_contains(Event.venue_address, contains), 9),
-            (ilike_contains(Event.host_name, contains), 10),
-            else_=20,
+        rank_expr = sum((cls._event_token_score(t) for t in tokens[:6]), 0) + case(
+            (exact_variants(Event.title, clean_q), 4000),
+            (exact_variants(Event.title_hi, clean_q), 4000),
+            (prefix_variants(Event.title, clean_q), 2000),
+            else_=0,
         )
         return where_cond, rank_expr
 
@@ -144,8 +293,8 @@ class EventRepository(BaseRepository[Event]):
                 Event.event_groups.any(EventGroup.group_id.in_(group_ids)),
             )
             if include_ungrouped:
-                # An all-groups event has group_id IS NULL (or no group selection).
-                ungrouped = or_(Event.group_id.is_(None), ~Event.event_groups.any())
+                # An all-groups event has NO primary group AND NO event_groups links.
+                ungrouped = and_(Event.group_id.is_(None), ~Event.event_groups.any())
                 clauses.append(or_(group_match, ungrouped))
             else:
                 clauses.append(group_match)
@@ -194,7 +343,7 @@ class EventRepository(BaseRepository[Event]):
                 Event.event_groups.any(EventGroup.group_id.in_(group_ids)),
             )
             if include_ungrouped:
-                ungrouped = or_(Event.group_id.is_(None), ~Event.event_groups.any())
+                ungrouped = and_(Event.group_id.is_(None), ~Event.event_groups.any())
                 stmt = stmt.where(or_(group_match, ungrouped))
             else:
                 stmt = stmt.where(group_match)
@@ -210,15 +359,17 @@ class EventRepository(BaseRepository[Event]):
             _, _, loc_needle, _ = like_patterns(location)
             stmt = stmt.where(
                 or_(
+                    contains_variants(Event.venue_name, location),
+                    contains_variants(Event.venue_name_hi, location),
+                    contains_variants(Event.venue_address, location),
                     ilike_contains(Event.venue_name, loc_needle),
-                    ilike_contains(Event.venue_address, loc_needle),
                     Event.location_id.in_(
                         select(Location.id).where(
                             or_(
-                                ilike_contains(Location.name, loc_needle),
-                                ilike_contains(Location.city, loc_needle),
-                                ilike_contains(Location.area, loc_needle),
-                                ilike_contains(Location.state, loc_needle),
+                                contains_variants(Location.name, location),
+                                contains_variants(Location.city, location),
+                                contains_variants(Location.area, location),
+                                contains_variants(Location.state, location),
                             )
                         )
                     ),
@@ -232,9 +383,11 @@ class EventRepository(BaseRepository[Event]):
         ).scalar_one()
 
         if rank_expr is not None:
-            stmt = stmt.order_by(rank_expr.asc(), Event.starts_at.desc())
+            stmt = stmt.order_by(
+                rank_expr.desc(), Event.starts_at.desc(), Event.id.asc()
+            )
         else:
-            stmt = stmt.order_by(Event.starts_at.desc())
+            stmt = stmt.order_by(Event.starts_at.desc(), Event.id.asc())
 
         result = await self.session.execute(stmt.limit(limit).offset(offset))
         return list(result.scalars().all()), int(total)
@@ -264,8 +417,14 @@ class EventRepository(BaseRepository[Event]):
                 public_only=public_only,
             )
         )
+        if search and search.strip():
+            _, rank_expr = self._build_search_expressions(search)
+            if rank_expr is not None:
+                return stmt.order_by(
+                    rank_expr.desc(), Event.starts_at.desc(), Event.id.asc()
+                )
         ordering = Event.starts_at.asc() if order == "asc" else Event.starts_at.desc()
-        return stmt.order_by(ordering)
+        return stmt.order_by(ordering, Event.id.asc())
 
     async def list_filtered(
         self,

@@ -272,3 +272,4 @@ class MemberListItemOut(MemberOut, ProfileOut):
 
     member_id: UUID | None = None
     status: str | None = None
+    matched_spouse_name: str | None = None

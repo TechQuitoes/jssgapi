@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING
 
-from sqlalchemy import ForeignKey, String
+from sqlalchemy import ForeignKey, String, Text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -34,6 +34,8 @@ class Location(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
     latitude: Mapped[float | None] = mapped_column(nullable=True)
     longitude: Mapped[float | None] = mapped_column(nullable=True)
     is_active: Mapped[bool] = mapped_column(default=True, nullable=False)
+    search_latin: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_phonetic: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     parent: Mapped[Location | None] = relationship(
         remote_side="Location.id", back_populates="children"

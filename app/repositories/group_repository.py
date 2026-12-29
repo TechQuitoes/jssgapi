@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 
 from sqlalchemy import String, and_, case, cast, delete, func, or_, select, text, update
+from sqlalchemy.orm import aliased
 
 from app.models.fee import Fee
 from app.models.group import SocialGroup
@@ -16,14 +17,18 @@ from app.models.trustee import Trustee
 from app.repositories.base_repository import BaseRepository
 from app.repositories.search_utils import (
     combine_token_search,
+    contains_variants,
+    exact_variants,
     ilike_contains,
-    ilike_exact,
     ilike_prefix,
-    ilike_word_prefix,
     like_patterns,
     phone_match_conditions,
+    phonetic_match_condition,
+    prefix_variants,
+    word_start_variants,
 )
 from app.utils.helpers import is_valid_uuid
+from app.utils.search_normalize import tokenize_search_query
 
 #: Tables whose ``group_id`` FK is ``ON DELETE CASCADE``. A hard delete would
 #: silently destroy these rows, so the delete route checks them first and
@@ -47,32 +52,48 @@ class GroupRepository(BaseRepository[SocialGroup]):
 
     @staticmethod
     def _group_term_condition(term: str, *, include_members: bool = True):
-        escaped, prefix, contains, _ = like_patterns(term)
+        _, prefix, contains, _ = like_patterns(term)
+        loc_sub = aliased(Location)
         location_match = SocialGroup.location_id.in_(
-            select(Location.id).where(
+            select(loc_sub.id).where(
                 or_(
-                    ilike_contains(Location.name, contains),
-                    ilike_contains(Location.city, contains),
-                    ilike_contains(Location.area, contains),
-                    ilike_contains(Location.state, contains),
-                    ilike_contains(Location.pincode, contains),
+                    contains_variants(loc_sub.name, term),
+                    contains_variants(loc_sub.name_hi, term),
+                    contains_variants(loc_sub.city, term),
+                    contains_variants(loc_sub.area, term),
+                    contains_variants(loc_sub.state, term),
+                    ilike_contains(loc_sub.pincode, contains),
+                    contains_variants(loc_sub.search_latin, term),
                 )
             )
         )
         conditions = [
-            ilike_contains(SocialGroup.name, contains),
-            ilike_contains(SocialGroup.name_hi, contains),
+            contains_variants(SocialGroup.name, term),
+            contains_variants(SocialGroup.name_hi, term),
             ilike_contains(SocialGroup.group_id, contains),
-            ilike_contains(SocialGroup.city, contains),
-            ilike_contains(SocialGroup.state, contains),
-            ilike_contains(SocialGroup.description, contains),
-            ilike_contains(SocialGroup.address, contains),
-            ilike_contains(SocialGroup.contact_name, contains),
+            contains_variants(SocialGroup.city, term),
+            contains_variants(SocialGroup.state, term),
+            contains_variants(SocialGroup.category, term),
+            contains_variants(SocialGroup.description, term),
+            contains_variants(SocialGroup.description_hi, term),
+            contains_variants(SocialGroup.address, term),
+            contains_variants(SocialGroup.contact_name, term),
+            contains_variants(SocialGroup.contact_name_hi, term),
             ilike_contains(SocialGroup.contact_email, contains),
-            *phone_match_conditions(SocialGroup.contact_phone, term),
+            contains_variants(SocialGroup.search_latin, term),
+            *phone_match_conditions(SocialGroup.contact_phone, term, min_digits=3),
             ilike_prefix(cast(SocialGroup.id, String), prefix),
             location_match,
         ]
+        ph_group = phonetic_match_condition(SocialGroup.search_phonetic, term)
+        if ph_group is not None:
+            conditions.append(ph_group)
+        ph_loc = phonetic_match_condition(loc_sub.search_phonetic, term)
+        if ph_loc is not None:
+            conditions.append(
+                SocialGroup.location_id.in_(select(loc_sub.id).where(ph_loc))
+            )
+
         if include_members:
             member_link_match = or_(
                 Member.group_id == SocialGroup.id,
@@ -89,19 +110,22 @@ class GroupRepository(BaseRepository[SocialGroup]):
                     member_link_match,
                     Member.is_deleted.is_(False),
                     or_(
-                        ilike_contains(Member.first_name, contains),
-                        ilike_contains(Member.middle_name, contains),
-                        ilike_contains(Member.last_name, contains),
+                        contains_variants(Member.first_name, term),
+                        contains_variants(Member.middle_name, term),
+                        contains_variants(Member.last_name, term),
+                        contains_variants(Member.first_name_hi, term),
+                        contains_variants(Member.last_name_hi, term),
                         ilike_contains(Member.membership_number, contains),
                         ilike_contains(Member.contact_email, contains),
-                        *phone_match_conditions(Member.contact_phone, term),
-                        ilike_contains(Member.profile_data["full_name"].astext, contains),
-                        ilike_contains(Member.profile_data["spouse_name"].astext, contains),
+                        *phone_match_conditions(Member.contact_phone, term, min_digits=3),
+                        contains_variants(Member.profile_data["full_name"].astext, term),
+                        contains_variants(Member.profile_data["spouse_name"].astext, term),
                         *phone_match_conditions(
-                            Member.profile_data["spouse_mobile"].astext, term
+                            Member.profile_data["spouse_mobile"].astext, term, min_digits=3
                         ),
-                        ilike_contains(Member.profile_data["city"].astext, contains),
-                        ilike_contains(Member.profile_data["area"].astext, contains),
+                        contains_variants(Member.profile_data["city"].astext, term),
+                        contains_variants(Member.profile_data["area"].astext, term),
+                        contains_variants(Member.search_latin, term),
                     ),
                 )
                 .correlate(SocialGroup)
@@ -112,77 +136,158 @@ class GroupRepository(BaseRepository[SocialGroup]):
             conditions.append(SocialGroup.id == uuid.UUID(term))
         return or_(*conditions)
 
+    @staticmethod
+    def _group_token_score(term: str):
+        _, prefix, contains, _ = like_patterns(term)
+        shorter_name = 40 - func.least(func.length(func.coalesce(SocialGroup.name, "")), 40)
+        cases = [
+            # 1. Group name prefix on EN / HI (+ shorter name & exact bonus)
+            (
+                or_(
+                    exact_variants(SocialGroup.name, term),
+                    exact_variants(SocialGroup.name_hi, term),
+                    ilike_prefix(SocialGroup.group_id, prefix),
+                ),
+                11000 + shorter_name,
+            ),
+            (
+                or_(
+                    prefix_variants(SocialGroup.name, term),
+                    prefix_variants(SocialGroup.name_hi, term),
+                ),
+                10000 + shorter_name,
+            ),
+            # 2. Word-start match on name, name_hi
+            (
+                or_(
+                    word_start_variants(SocialGroup.name, term),
+                    word_start_variants(SocialGroup.name_hi, term),
+                ),
+                9000 + shorter_name,
+            ),
+            # 3. city, location prefix -> word-start
+            (
+                or_(
+                    prefix_variants(SocialGroup.city, term),
+                    prefix_variants(Location.city, term),
+                    prefix_variants(Location.name, term),
+                ),
+                8200,
+            ),
+            (
+                or_(
+                    word_start_variants(SocialGroup.city, term),
+                    word_start_variants(Location.city, term),
+                    word_start_variants(Location.name, term),
+                ),
+                8000,
+            ),
+            # 4. name, name_hi substring
+            (
+                or_(
+                    contains_variants(SocialGroup.name, term),
+                    contains_variants(SocialGroup.name_hi, term),
+                    ilike_contains(SocialGroup.group_id, contains),
+                ),
+                7000,
+            ),
+            # 5. city, location substring
+            (
+                or_(
+                    contains_variants(SocialGroup.city, term),
+                    contains_variants(Location.city, term),
+                    contains_variants(Location.name, term),
+                    contains_variants(Location.area, term),
+                    contains_variants(SocialGroup.state, term),
+                ),
+                6000,
+            ),
+            # 6. category prefix -> substring
+            (prefix_variants(SocialGroup.category, term), 5200),
+            (contains_variants(SocialGroup.category, term), 5000),
+            # 7. description substring (+ latinized fallback)
+            (
+                or_(
+                    contains_variants(SocialGroup.description, term),
+                    contains_variants(SocialGroup.description_hi, term),
+                    contains_variants(SocialGroup.search_latin, term),
+                ),
+                4000,
+            ),
+        ]
+        # 8. Phonetic fallback on name, name_hi, city (token len >= 3, phonetic len >= 2)
+        ph_conds = [
+            c
+            for c in (
+                phonetic_match_condition(SocialGroup.search_phonetic, term),
+                phonetic_match_condition(Location.search_phonetic, term),
+            )
+            if c is not None
+        ]
+        if ph_conds:
+            cases.append((or_(*ph_conds), 2000))
+        return case(*cases, else_=100)
+
     async def search(
         self,
         query: str,
         group_id=None,
+        group_ids: set[uuid.UUID] | None = None,
+        status: str | None = None,
+        city: str | None = None,
+        category: str | None = None,
+        active_only: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> list[SocialGroup]:
-        clean_q = query.strip()
-        escaped, prefix, contains, word_prefix = like_patterns(clean_q)
-        conds = [
-            ilike_contains(SocialGroup.name, contains),
-            ilike_contains(SocialGroup.name_hi, contains),
-            ilike_contains(SocialGroup.group_id, contains),
-            ilike_contains(SocialGroup.city, contains),
-            ilike_contains(SocialGroup.state, contains),
-            ilike_prefix(cast(SocialGroup.id, String), prefix),
-        ]
-        if is_valid_uuid(clean_q):
-            conds.append(SocialGroup.id == uuid.UUID(clean_q))
-
-        rank_expr = case(
-            (ilike_exact(SocialGroup.name, escaped), 1),
-            (ilike_exact(SocialGroup.group_id, escaped), 1),
-            (ilike_prefix(SocialGroup.name, prefix), 2),
-            (ilike_prefix(SocialGroup.group_id, prefix), 2),
-            (ilike_word_prefix(SocialGroup.name, word_prefix), 3),
-            (ilike_prefix(SocialGroup.city, prefix), 4),
-            (ilike_contains(SocialGroup.name, contains), 5),
-            else_=10,
+        rows, _ = await self.search_detailed(
+            query,
+            group_id=group_id,
+            group_ids=group_ids,
+            status=status,
+            city=city,
+            category=category,
+            active_only=active_only,
+            include_members=False,
+            limit=limit,
+            offset=offset,
         )
-        stmt = select(SocialGroup).where(
-            SocialGroup.is_deleted.is_(False),
-            or_(*conds),
-        )
-        # Scope must narrow a search as well as a listing, otherwise searching by
-        # name leaks groups the caller is not allowed to see.
-        if group_id is not None:
-            stmt = stmt.where(SocialGroup.id == group_id)
-        stmt = (
-            stmt.order_by(rank_expr.asc(), SocialGroup.name.asc())
-            .limit(limit)
-            .offset(offset)
-        )
-        result = await self.session.execute(stmt)
-        return list(result.scalars().all())
+        return [row[0] for row in rows]
 
     async def search_detailed(
         self,
-        query: str,
+        query: str | None,
         group_id=None,
+        group_ids: set[uuid.UUID] | None = None,
         status: str | None = None,
         location: str | None = None,
+        city: str | None = None,
+        category: str | None = None,
+        active_only: bool = False,
+        include_members: bool = True,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[tuple[SocialGroup, str | None, int]], int]:
-        """Keyword search across a group's own fields, its location and members.
-
-        A group matches when the keyword appears in its name/code/description/contact
-        details, in its linked location, or in any of its members. Natural ranking
-        prioritizes exact/prefix/word-start matches on group name, code, and city.
-        """
-        clean_q = query.strip()
-        escaped, prefix, contains, word_prefix = like_patterns(clean_q)
-        tokens = [t for t in clean_q.split() if t]
-
-        single_needle_match = self._group_term_condition(clean_q, include_members=True)
-        where_condition = combine_token_search(
-            single_needle_match,
-            tokens,
-            lambda t: self._group_term_condition(t, include_members=True),
-        )
+        """Keyword search across a group's own fields, its location and (optionally) members."""
+        tokens = tokenize_search_query(query)
+        where_condition = None
+        rank_expr = None
+        if tokens:
+            clean_q = " ".join(tokens)
+            single_needle_match = self._group_term_condition(
+                clean_q, include_members=include_members
+            )
+            where_condition = combine_token_search(
+                single_needle_match,
+                tokens,
+                lambda t: self._group_term_condition(t, include_members=include_members),
+            )
+            rank_expr = sum((self._group_token_score(t) for t in tokens[:6]), 0) + case(
+                (exact_variants(SocialGroup.name, clean_q), 4000),
+                (exact_variants(SocialGroup.name_hi, clean_q), 4000),
+                (prefix_variants(SocialGroup.name, clean_q), 2000),
+                else_=0,
+            )
 
         member_count = (
             select(func.count(func.distinct(Member.id)))
@@ -204,25 +309,59 @@ class GroupRepository(BaseRepository[SocialGroup]):
         stmt = (
             select(SocialGroup, Location.name, member_count)
             .outerjoin(Location, Location.id == SocialGroup.location_id)
-            .where(SocialGroup.is_deleted.is_(False), where_condition)
+            .where(SocialGroup.is_deleted.is_(False))
         )
+        if where_condition is not None:
+            stmt = stmt.where(where_condition)
         if group_id is not None:
             stmt = stmt.where(SocialGroup.id == group_id)
+        if group_ids is not None:
+            if not group_ids:
+                stmt = stmt.where(SocialGroup.id.is_(None))
+            else:
+                stmt = stmt.where(SocialGroup.id.in_(group_ids))
         if status is not None:
             stmt = stmt.where(SocialGroup.status == status)
-        if location:
-            _, _, location_needle, _ = like_patterns(location)
+        if active_only:
+            stmt = stmt.where(
+                SocialGroup.is_active.is_(True),
+                func.upper(func.trim(SocialGroup.status)) == "ACTIVE",
+            )
+        if city:
+            loc_city_sub = aliased(Location)
             stmt = stmt.where(
                 or_(
-                    ilike_contains(SocialGroup.city, location_needle),
-                    ilike_contains(SocialGroup.state, location_needle),
+                    contains_variants(SocialGroup.city, city),
+                    contains_variants(Location.city, city),
+                    contains_variants(Location.name, city),
                     SocialGroup.location_id.in_(
-                        select(Location.id).where(
+                        select(loc_city_sub.id).where(
                             or_(
-                                ilike_contains(Location.name, location_needle),
-                                ilike_contains(Location.city, location_needle),
-                                ilike_contains(Location.area, location_needle),
-                                ilike_contains(Location.state, location_needle),
+                                contains_variants(loc_city_sub.city, city),
+                                contains_variants(loc_city_sub.name, city),
+                            )
+                        )
+                    ),
+                )
+            )
+        if category:
+            stmt = stmt.where(
+                func.lower(func.trim(func.coalesce(SocialGroup.category, "")))
+                == category.strip().lower()
+            )
+        if location:
+            loc_filter_sub = aliased(Location)
+            stmt = stmt.where(
+                or_(
+                    contains_variants(SocialGroup.city, location),
+                    contains_variants(SocialGroup.state, location),
+                    SocialGroup.location_id.in_(
+                        select(loc_filter_sub.id).where(
+                            or_(
+                                contains_variants(loc_filter_sub.name, location),
+                                contains_variants(loc_filter_sub.city, location),
+                                contains_variants(loc_filter_sub.area, location),
+                                contains_variants(loc_filter_sub.state, location),
                             )
                         )
                     ),
@@ -235,29 +374,14 @@ class GroupRepository(BaseRepository[SocialGroup]):
             )
         ).scalar_one()
 
-        rank_expr = case(
-            (ilike_exact(SocialGroup.name, escaped), 1),
-            (ilike_exact(SocialGroup.group_id, escaped), 1),
-            (ilike_prefix(SocialGroup.name, prefix), 2),
-            (ilike_prefix(SocialGroup.group_id, prefix), 2),
-            (ilike_word_prefix(SocialGroup.name, word_prefix), 3),
-            (ilike_prefix(SocialGroup.city, prefix), 4),
-            (ilike_prefix(Location.city, prefix), 4),
-            (ilike_prefix(Location.name, prefix), 5),
-            (ilike_prefix(SocialGroup.state, prefix), 5),
-            (ilike_contains(SocialGroup.name, contains), 6),
-            (ilike_contains(SocialGroup.group_id, contains), 6),
-            (ilike_contains(SocialGroup.city, contains), 7),
-            (ilike_contains(Location.city, contains), 8),
-            (ilike_prefix(cast(SocialGroup.id, String), prefix), 9),
-            else_=20,
-        )
+        if rank_expr is not None:
+            stmt = stmt.order_by(
+                rank_expr.desc(), SocialGroup.name.asc(), SocialGroup.id.asc()
+            )
+        else:
+            stmt = stmt.order_by(SocialGroup.name.asc(), SocialGroup.id.asc())
 
-        result = await self.session.execute(
-            stmt.order_by(rank_expr.asc(), SocialGroup.name.asc())
-            .limit(limit)
-            .offset(offset)
-        )
+        result = await self.session.execute(stmt.limit(limit).offset(offset))
         rows = [(row[0], row[1], int(row[2] or 0)) for row in result.all()]
         return rows, int(total)
 

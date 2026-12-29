@@ -15,7 +15,10 @@ from app.models.member import Member
 from app.models.user import Role, User
 from app.schemas.guest import GuestApproveRequest, GuestOut
 from app.services.audit_service import AuditService
-from app.services.member_deletion_service import hard_delete_rejected_account
+from app.services.member_deletion_service import (
+    hard_delete_account,
+    hard_delete_rejected_account,
+)
 
 router = APIRouter(prefix="/guests", tags=["Guests"])
 
@@ -225,7 +228,25 @@ async def delete_guest(
     if user_role is not RoleName.GUEST:
         raise ForbiddenException("This user is not a Guest account.")
 
-    user.soft_delete()
-    await db.flush()
+    linked_member = (
+        await db.execute(select(Member).where(Member.user_id == user.id))
+    ).scalar_one_or_none()
+    await AuditService(db).log(
+        AuditAction.MEMBER_DELETE,
+        user_id=current_user.id,
+        entity_type="guest",
+        entity_id=user.id,
+        details={"hard_delete": True},
+    )
+    await hard_delete_account(
+        db,
+        member=linked_member,
+        user=user,
+        actor_user_id=current_user.id,
+        protect_actor=False,
+        delete_member_record=True,
+    )
+    await invalidate_member_cache()
+    await invalidate_group_cache()
 
     return ok("Guest deleted successfully")

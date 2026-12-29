@@ -1489,6 +1489,15 @@ class RegistrationSyncService:
     ) -> Member:
         columns = self._member_columns(row)
         if user is None:
+            from app.services.member_deletion_service import (
+                purge_soft_deleted_conflicts,
+            )
+
+            await purge_soft_deleted_conflicts(
+                self.session,
+                phones=[row.phone] if row.phone else (),
+                emails=[row.email] if row.email else (),
+            )
             user = User(
                 phone_number=row.phone,
                 full_name=row.full_name,

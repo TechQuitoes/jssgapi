@@ -12,19 +12,34 @@ from app.models.location import Location
 from app.models.member import Member
 from app.models.member_group import MemberGroupMembership
 from app.models.professional import ProfessionalInformation
+from app.models.search_hooks import SPOUSE_RELATIONSHIP_KEYWORDS, is_spouse_relationship
 from app.models.user import Role, User
 from app.repositories.base_repository import BaseRepository
 from app.repositories.search_utils import (
     combine_token_search,
+    compact_id_condition,
+    contains_variants,
+    exact_variants,
     ilike_contains,
-    ilike_exact,
     ilike_prefix,
-    ilike_word_prefix,
     like_patterns,
     phone_match_conditions,
     phone_prefix_conditions,
+    phonetic_match_condition,
+    prefix_variants,
+    word_start_variants,
 )
 from app.utils.helpers import is_valid_uuid
+from app.utils.search_normalize import (
+    build_search_latin_text,
+    contains_devanagari,
+    digits_only,
+    phonetic_key,
+    query_token_phonetic,
+    query_token_variants,
+    split_words,
+    tokenize_search_query,
+)
 
 # ``Member.group`` and ``Member.location`` use the default lazy strategy, which
 # cannot be resolved inside an async session. Any query whose caller needs the
@@ -276,6 +291,27 @@ def member_group_filter(group_id):
     return or_(Member.group_id == group_id, linked)
 
 
+def member_groups_filter(group_ids: set[UUID]):
+    """Members linked to ANY of ``group_ids`` (primary or secondary membership)."""
+    if not group_ids:
+        return Member.id.is_(None)
+    linked = (
+        select(MemberGroupMembership.id)
+        .where(
+            MemberGroupMembership.member_id == Member.id,
+            MemberGroupMembership.group_id.in_(group_ids),
+        )
+        .exists()
+    )
+    return or_(Member.group_id.in_(group_ids), linked)
+
+
+def spouse_relationship_filter():
+    """Match FamilyMember rows representing a spouse (EN & HI)."""
+    rel_lower = func.lower(func.coalesce(FamilyMember.relationship_type, ""))
+    return or_(*(rel_lower.contains(kw) for kw in SPOUSE_RELATIONSHIP_KEYWORDS))
+
+
 def group_name_filter(group_name: str):
     """Case-insensitive match of a member's social group by name.
 
@@ -286,28 +322,27 @@ def group_name_filter(group_name: str):
     whose name is stored on the other side.
     """
     needle = group_name.strip().casefold()
-    # Stored names may carry stray padding (sheet imports and free-text edits do
-    # not trim), while the filter value comes from the trimmed option list, so
-    # both sides are trimmed before the case-insensitive comparison.
     profile_name = func.lower(
         func.trim(Member.profile_data["social_group_name"].astext)
     )
+    sg_linked = aliased(SocialGroup)
     linked_group = (
         select(MemberGroupMembership.id)
-        .join(SocialGroup, SocialGroup.id == MemberGroupMembership.group_id)
+        .join(sg_linked, sg_linked.id == MemberGroupMembership.group_id)
         .where(
             MemberGroupMembership.member_id == Member.id,
-            SocialGroup.is_deleted.is_(False),
-            func.lower(func.trim(SocialGroup.name)) == needle,
+            sg_linked.is_deleted.is_(False),
+            func.lower(func.trim(sg_linked.name)) == needle,
         )
         .exists()
     )
+    sg_legacy = aliased(SocialGroup)
     legacy_linked = (
-        select(SocialGroup.id)
+        select(sg_legacy.id)
         .where(
-            SocialGroup.id == Member.group_id,
-            SocialGroup.is_deleted.is_(False),
-            func.lower(func.trim(SocialGroup.name)) == needle,
+            sg_legacy.id == Member.group_id,
+            sg_legacy.is_deleted.is_(False),
+            func.lower(func.trim(sg_legacy.name)) == needle,
         )
         .exists()
     )
@@ -370,7 +405,7 @@ def designation_filter(designation: str | None = None):
 
 def _member_term_conditions(term: str):
     """Build all field-matching SQL conditions for a single search term on Member."""
-    escaped, prefix, contains, word_prefix = like_patterns(term)
+    _, prefix, contains, _ = like_patterns(term)
 
     full_name_first_last = func.concat(
         Member.first_name, " ", func.coalesce(Member.last_name, "")
@@ -386,15 +421,16 @@ def _member_term_conditions(term: str):
         Member.last_name, " ", func.coalesce(Member.first_name, "")
     )
 
-    spouse_rel_types = ["spouse", "wife", "husband"]
     spouse_name_exists = (
         select(FamilyMember.id)
         .where(
             FamilyMember.member_id == Member.id,
-            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
+            spouse_relationship_filter(),
             or_(
-                ilike_contains(FamilyMember.name, contains),
-                ilike_contains(FamilyMember.name_hi, contains),
+                contains_variants(FamilyMember.name, term),
+                contains_variants(FamilyMember.name_hi, term),
+                contains_variants(FamilyMember.occupation, term),
+                contains_variants(FamilyMember.occupation_hi, term),
             ),
         )
         .exists()
@@ -403,87 +439,128 @@ def _member_term_conditions(term: str):
         select(FamilyMember.id)
         .where(
             FamilyMember.member_id == Member.id,
-            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-            or_(*phone_match_conditions(FamilyMember.contact_phone, term)),
+            spouse_relationship_filter(),
+            or_(*phone_match_conditions(FamilyMember.contact_phone, term, min_digits=3)),
         )
         .exists()
     )
+    sg_sec = aliased(SocialGroup)
     secondary_group_exists = (
         select(MemberGroupMembership.id)
-        .join(SocialGroup, SocialGroup.id == MemberGroupMembership.group_id)
+        .join(sg_sec, sg_sec.id == MemberGroupMembership.group_id)
         .where(
             MemberGroupMembership.member_id == Member.id,
-            SocialGroup.is_deleted.is_(False),
+            sg_sec.is_deleted.is_(False),
             or_(
-                ilike_contains(SocialGroup.name, contains),
-                ilike_contains(SocialGroup.name_hi, contains),
-                ilike_contains(SocialGroup.group_id, contains),
-                ilike_contains(SocialGroup.city, contains),
-                ilike_contains(SocialGroup.state, contains),
+                contains_variants(sg_sec.name, term),
+                contains_variants(sg_sec.name_hi, term),
+                ilike_contains(sg_sec.group_id, contains),
+                contains_variants(sg_sec.city, term),
+                contains_variants(sg_sec.state, term),
+                contains_variants(sg_sec.search_latin, term),
             ),
         )
         .exists()
     )
 
     conditions = [
-        # Names & Hindi names
-        ilike_contains(Member.first_name, contains),
-        ilike_contains(Member.middle_name, contains),
-        ilike_contains(Member.last_name, contains),
-        ilike_contains(Member.first_name_hi, contains),
-        ilike_contains(Member.middle_name_hi, contains),
-        ilike_contains(Member.last_name_hi, contains),
-        ilike_contains(full_name_first_last, contains),
-        ilike_contains(full_name_with_middle, contains),
-        ilike_contains(full_name_last_first, contains),
-        ilike_contains(Member.profile_data["full_name"].astext, contains),
+        # Names & Hindi names (script-invariant via variants + search_latin)
+        contains_variants(Member.first_name, term),
+        contains_variants(Member.middle_name, term),
+        contains_variants(Member.last_name, term),
+        contains_variants(Member.first_name_hi, term),
+        contains_variants(Member.middle_name_hi, term),
+        contains_variants(Member.last_name_hi, term),
+        contains_variants(full_name_first_last, term),
+        contains_variants(full_name_with_middle, term),
+        contains_variants(full_name_last_first, term),
+        contains_variants(Member.profile_data["full_name"].astext, term),
+        contains_variants(Member.search_latin, term),
         # Contact & membership
         ilike_contains(Member.contact_email, contains),
-        *phone_match_conditions(Member.contact_phone, term),
-        *phone_match_conditions(Member.profile_data["phone"].astext, term),
-        *phone_match_conditions(Member.profile_data["mobile_number"].astext, term),
+        *phone_match_conditions(Member.contact_phone, term, min_digits=3),
+        *phone_match_conditions(Member.profile_data["phone"].astext, term, min_digits=3),
+        *phone_match_conditions(Member.profile_data["mobile_number"].astext, term, min_digits=3),
+        *phone_match_conditions(Member.search_phone_digits, term, min_digits=3),
         ilike_contains(Member.membership_number, contains),
-        ilike_contains(Member.address_line, contains),
-        ilike_contains(Member.address_line_hi, contains),
-        ilike_contains(Member.occupation_summary, contains),
-        ilike_contains(Member.occupation_summary_hi, contains),
-        ilike_contains(Member.post_holder_title, contains),
-        # Spouse fields (profile_data + family_members)
-        ilike_contains(Member.profile_data["spouse_name"].astext, contains),
-        *phone_match_conditions(Member.profile_data["spouse_mobile"].astext, term),
+        contains_variants(Member.address_line, term),
+        contains_variants(Member.address_line_hi, term),
+        contains_variants(Member.occupation_summary, term),
+        contains_variants(Member.occupation_summary_hi, term),
+        contains_variants(Member.post_holder_title, term),
+        # Spouse fields (profile_data + family_members + precomputed)
+        contains_variants(Member.profile_data["spouse_name"].astext, term),
+        contains_variants(Member.profile_data["spouse_occupation"].astext, term),
+        contains_variants(Member.profile_data["spouse_education"].astext, term),
+        contains_variants(Member.search_spouse_latin, term),
+        *phone_match_conditions(Member.profile_data["spouse_mobile"].astext, term, min_digits=3),
+        *phone_match_conditions(Member.search_spouse_phone, term, min_digits=3),
         spouse_name_exists,
         spouse_phone_exists,
         # Location fields (City, State, Area, Pincode, Address)
-        ilike_contains(Location.name, contains),
-        ilike_contains(Location.city, contains),
-        ilike_contains(Location.state, contains),
-        ilike_contains(Location.area, contains),
+        contains_variants(Location.name, term),
+        contains_variants(Location.name_hi, term),
+        contains_variants(Location.city, term),
+        contains_variants(Location.state, term),
+        contains_variants(Location.area, term),
         ilike_contains(Location.pincode, contains),
-        ilike_contains(Member.profile_data["city"].astext, contains),
-        ilike_contains(Member.profile_data["state"].astext, contains),
-        ilike_contains(Member.profile_data["area"].astext, contains),
-        ilike_contains(Member.profile_data["address"].astext, contains),
+        contains_variants(Location.search_latin, term),
+        contains_variants(Member.profile_data["city"].astext, term),
+        contains_variants(Member.profile_data["state"].astext, term),
+        contains_variants(Member.profile_data["area"].astext, term),
+        contains_variants(Member.profile_data["address"].astext, term),
         ilike_contains(Member.profile_data["pincode"].astext, contains),
         # Social Group (primary, secondary memberships, and free-text sheet group)
-        ilike_contains(SocialGroup.name, contains),
-        ilike_contains(SocialGroup.name_hi, contains),
+        contains_variants(SocialGroup.name, term),
+        contains_variants(SocialGroup.name_hi, term),
         ilike_contains(SocialGroup.group_id, contains),
-        ilike_contains(SocialGroup.city, contains),
-        ilike_contains(SocialGroup.state, contains),
+        contains_variants(SocialGroup.city, term),
+        contains_variants(SocialGroup.state, term),
+        contains_variants(SocialGroup.search_latin, term),
         secondary_group_exists,
-        ilike_contains(Member.profile_data["social_group_name"].astext, contains),
-        ilike_contains(
-            Member.profile_data["social_group_association_name"].astext, contains
+        contains_variants(Member.profile_data["social_group_name"].astext, term),
+        contains_variants(
+            Member.profile_data["social_group_association_name"].astext, term
         ),
         # Occupation / Education / Designation
-        ilike_contains(Member.profile_data["member_occupation"].astext, contains),
-        ilike_contains(Member.profile_data["member_education"].astext, contains),
-        ilike_contains(Member.profile_data["company_name"].astext, contains),
-        ilike_contains(Member.profile_data["group_designation"].astext, contains),
+        contains_variants(Member.profile_data["member_occupation"].astext, term),
+        contains_variants(Member.profile_data["member_education"].astext, term),
+        contains_variants(Member.profile_data["company_name"].astext, term),
+        contains_variants(Member.profile_data["group_designation"].astext, term),
         # Member ID & Group ID prefix
         ilike_prefix(cast(Member.id, String), prefix),
         ilike_prefix(cast(Member.group_id, String), prefix),
     ]
+
+    compact_cond = compact_id_condition(
+        Member.membership_number, term, precomputed_col=Member.search_compact_id, min_len=2
+    )
+    if compact_cond is not None:
+        conditions.append(compact_cond)
+
+    # Phonetic fallback (only when token.length >= 3 and phonetic_key.length >= 2)
+    for ph_col in (
+        Member.search_phonetic,
+        Member.search_spouse_phonetic,
+        Location.search_phonetic,
+        SocialGroup.search_phonetic,
+    ):
+        ph_cond = phonetic_match_condition(ph_col, term)
+        if ph_cond is not None:
+            conditions.append(ph_cond)
+
+    ph_secondary = phonetic_match_condition(sg_sec.search_phonetic, term)
+    if ph_secondary is not None:
+        conditions.append(
+            select(MemberGroupMembership.id)
+            .join(sg_sec, sg_sec.id == MemberGroupMembership.group_id)
+            .where(
+                MemberGroupMembership.member_id == Member.id,
+                sg_sec.is_deleted.is_(False),
+                ph_secondary,
+            )
+            .exists()
+        )
 
     if is_valid_uuid(term):
         parsed_uuid = UUID(term)
@@ -492,116 +569,384 @@ def _member_term_conditions(term: str):
     return or_(*conditions)
 
 
-def _build_member_search_expressions(query: str):
-    clean_q = query.strip()
-    if not clean_q:
-        return None, None
-
-    escaped, prefix, contains, word_prefix = like_patterns(clean_q)
-    tokens = [t for t in clean_q.split() if t]
+def _member_token_score(term: str):
+    """Score a single token against the 15 Member priority tiers (higher = better)."""
+    _, prefix, contains, _ = like_patterns(term)
 
     full_name_first_last = func.concat(
         Member.first_name, " ", func.coalesce(Member.last_name, "")
     )
-    spouse_rel_types = ["spouse", "wife", "husband"]
-    spouse_name_prefix_exists = (
+    spouse_prefix_exists = (
         select(FamilyMember.id)
         .where(
             FamilyMember.member_id == Member.id,
-            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-            ilike_prefix(FamilyMember.name, prefix),
+            spouse_relationship_filter(),
+            or_(
+                prefix_variants(FamilyMember.name, term),
+                prefix_variants(FamilyMember.name_hi, term),
+            ),
         )
         .exists()
     )
-    spouse_name_word_exists = (
+    spouse_word_exists = (
         select(FamilyMember.id)
         .where(
             FamilyMember.member_id == Member.id,
-            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-            ilike_word_prefix(FamilyMember.name, word_prefix),
+            spouse_relationship_filter(),
+            or_(
+                word_start_variants(FamilyMember.name, term),
+                word_start_variants(FamilyMember.name_hi, term),
+            ),
         )
         .exists()
     )
-    spouse_name_exists = (
+    spouse_sub_exists = (
         select(FamilyMember.id)
         .where(
             FamilyMember.member_id == Member.id,
-            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-            ilike_contains(FamilyMember.name, contains),
+            spouse_relationship_filter(),
+            or_(
+                contains_variants(FamilyMember.name, term),
+                contains_variants(FamilyMember.name_hi, term),
+            ),
         )
         .exists()
     )
+    spouse_phone_conds = phone_match_conditions(
+        Member.profile_data["spouse_mobile"].astext, term, min_digits=3
+    ) + phone_match_conditions(Member.search_spouse_phone, term, min_digits=3)
     spouse_phone_exists = (
         select(FamilyMember.id)
         .where(
             FamilyMember.member_id == Member.id,
-            func.lower(FamilyMember.relationship_type).in_(spouse_rel_types),
-            or_(*phone_match_conditions(FamilyMember.contact_phone, clean_q)),
+            spouse_relationship_filter(),
+            or_(*phone_match_conditions(FamilyMember.contact_phone, term, min_digits=3)),
         )
         .exists()
     )
+    compact_cond = compact_id_condition(
+        Member.membership_number, term, precomputed_col=Member.search_compact_id, min_len=2
+    )
+    member_phone_conds = (
+        phone_match_conditions(Member.contact_phone, term, min_digits=3)
+        + phone_match_conditions(Member.profile_data["phone"].astext, term, min_digits=3)
+        + phone_match_conditions(Member.profile_data["mobile_number"].astext, term, min_digits=3)
+        + phone_match_conditions(Member.search_phone_digits, term, min_digits=3)
+    )
+    shorter_first = 40 - func.least(func.length(func.coalesce(Member.first_name, "")), 40)
+    shorter_last = 40 - func.least(func.length(func.coalesce(Member.last_name, "")), 40)
+
+    tier_cases = [
+        # 1. First name prefix (+ exact + shorter bonus)
+        (
+            or_(
+                exact_variants(Member.first_name, term),
+                exact_variants(Member.first_name_hi, term),
+            ),
+            16000 + shorter_first,
+        ),
+        (
+            or_(
+                prefix_variants(Member.first_name, term),
+                prefix_variants(Member.first_name_hi, term),
+            ),
+            15000 + shorter_first,
+        ),
+        # 2. Last name / surname prefix (+ exact + shorter bonus)
+        (
+            or_(
+                exact_variants(Member.last_name, term),
+                exact_variants(Member.last_name_hi, term),
+            ),
+            14800 + shorter_last,
+        ),
+        (
+            or_(
+                prefix_variants(Member.last_name, term),
+                prefix_variants(Member.last_name_hi, term),
+            ),
+            14000 + shorter_last,
+        ),
+        # 3. Middle name prefix
+        (
+            or_(
+                prefix_variants(Member.middle_name, term),
+                prefix_variants(Member.middle_name_hi, term),
+            ),
+            13000,
+        ),
+        # 5. City, location, area prefix -> word-start
+        (
+            or_(
+                prefix_variants(Location.city, term),
+                prefix_variants(Location.name, term),
+                prefix_variants(Location.area, term),
+                prefix_variants(Member.profile_data["city"].astext, term),
+                prefix_variants(Member.profile_data["area"].astext, term),
+            ),
+            11000,
+        ),
+        (
+            or_(
+                word_start_variants(Location.name, term),
+                word_start_variants(Location.city, term),
+                word_start_variants(Location.area, term),
+                word_start_variants(Member.profile_data["city"].astext, term),
+                word_start_variants(Member.profile_data["area"].astext, term),
+                word_start_variants(Member.address_line, term),
+                word_start_variants(Member.profile_data["address"].astext, term),
+            ),
+            10500,
+        ),
+        # 6. Group name prefix -> word-start
+        (
+            or_(
+                prefix_variants(SocialGroup.name, term),
+                prefix_variants(SocialGroup.name_hi, term),
+                ilike_prefix(SocialGroup.group_id, prefix),
+                prefix_variants(Member.profile_data["social_group_name"].astext, term),
+            ),
+            10000,
+        ),
+        (
+            or_(
+                word_start_variants(SocialGroup.name, term),
+                word_start_variants(SocialGroup.name_hi, term),
+                word_start_variants(Member.profile_data["social_group_name"].astext, term),
+            ),
+            9500,
+        ),
+        # 7. membership_number / id prefix -> substring -> compact alnum
+        (ilike_prefix(Member.membership_number, prefix), 9000),
+        (ilike_prefix(cast(Member.id, String), prefix), 9000),
+        (ilike_contains(Member.membership_number, contains), 8700),
+    ]
+    if compact_cond is not None:
+        tier_cases.append((compact_cond, 8500))
+    # 8. Phone digits match (len >= 3)
+    if member_phone_conds:
+        tier_cases.append((or_(*member_phone_conds), 8000))
+    # 9. Resolved spouse name prefix -> word-start -> spouse mobile digits
+    tier_cases.extend(
+        [
+            (
+                or_(
+                    prefix_variants(Member.profile_data["spouse_name"].astext, term),
+                    spouse_prefix_exists,
+                ),
+                7600,
+            ),
+            (
+                or_(
+                    word_start_variants(Member.profile_data["spouse_name"].astext, term),
+                    spouse_word_exists,
+                    word_start_variants(Member.search_spouse_latin, term),
+                ),
+                7300,
+            ),
+        ]
+    )
+    if spouse_phone_conds:
+        tier_cases.append((or_(*spouse_phone_conds, spouse_phone_exists), 7000))
+    else:
+        tier_cases.append((spouse_phone_exists, 7000))
+
+    tier_cases.extend(
+        [
+            # 10. full_name substring (and Latinized Hindi names)
+            (
+                or_(
+                    contains_variants(Member.first_name, term),
+                    contains_variants(Member.last_name, term),
+                    contains_variants(full_name_first_last, term),
+                    contains_variants(Member.profile_data["full_name"].astext, term),
+                    contains_variants(Member.first_name_hi, term),
+                    contains_variants(Member.last_name_hi, term),
+                ),
+                6500,
+            ),
+            # 11. Resolved spouse name substring
+            (
+                or_(
+                    contains_variants(Member.profile_data["spouse_name"].astext, term),
+                    spouse_sub_exists,
+                    contains_variants(Member.search_spouse_latin, term),
+                ),
+                6000,
+            ),
+            # 12. city, location, area, address substring
+            (
+                or_(
+                    contains_variants(Location.city, term),
+                    contains_variants(Location.name, term),
+                    contains_variants(Location.area, term),
+                    contains_variants(Location.state, term),
+                    contains_variants(Member.profile_data["city"].astext, term),
+                    contains_variants(Member.profile_data["area"].astext, term),
+                    contains_variants(Member.address_line, term),
+                    contains_variants(Member.profile_data["address"].astext, term),
+                ),
+                5500,
+            ),
+            # 13. group_name substring
+            (
+                or_(
+                    contains_variants(SocialGroup.name, term),
+                    contains_variants(SocialGroup.name_hi, term),
+                    contains_variants(Member.profile_data["social_group_name"].astext, term),
+                ),
+                5000,
+            ),
+            # 14. designation / occupation / email / spouse_occupation / spouse_education
+            (
+                or_(
+                    prefix_variants(Member.post_holder_title, term),
+                    prefix_variants(Member.profile_data["group_designation"].astext, term),
+                    prefix_variants(Member.occupation_summary, term),
+                    prefix_variants(Member.profile_data["member_occupation"].astext, term),
+                ),
+                4500,
+            ),
+            (
+                or_(
+                    contains_variants(Member.post_holder_title, term),
+                    contains_variants(Member.profile_data["group_designation"].astext, term),
+                    contains_variants(Member.occupation_summary, term),
+                    contains_variants(Member.profile_data["member_occupation"].astext, term),
+                    ilike_contains(Member.contact_email, contains),
+                ),
+                4200,
+            ),
+            (
+                or_(
+                    contains_variants(Member.profile_data["spouse_occupation"].astext, term),
+                    contains_variants(Member.profile_data["spouse_education"].astext, term),
+                    contains_variants(Member.search_latin, term),
+                ),
+                4000,
+            ),
+        ]
+    )
+
+    # 15. Phonetic fallback (only token len >= 3, phonetic len >= 2)
+    ph_conds = [
+        c
+        for c in (
+            phonetic_match_condition(Member.search_phonetic, term),
+            phonetic_match_condition(Member.search_spouse_phonetic, term),
+            phonetic_match_condition(Location.search_phonetic, term),
+            phonetic_match_condition(SocialGroup.search_phonetic, term),
+        )
+        if c is not None
+    ]
+    if ph_conds:
+        tier_cases.append((or_(*ph_conds), 2000))
+
+    return case(*tier_cases, else_=100)
+
+
+def _build_member_search_expressions(query: str):
+    tokens = tokenize_search_query(query)
+    if not tokens:
+        return None, None
+    clean_q = " ".join(tokens)
 
     single_needle_match = _member_term_conditions(clean_q)
     where_condition = combine_token_search(
         single_needle_match, tokens, _member_term_conditions
     )
 
-    rank_expr = case(
-        # 1. Exact matches on primary identity fields
-        (ilike_exact(Member.first_name, escaped), 1),
-        (ilike_exact(Member.last_name, escaped), 1),
-        (ilike_exact(full_name_first_last, escaped), 1),
-        (ilike_exact(Member.profile_data["full_name"].astext, escaped), 1),
-        (ilike_exact(Member.membership_number, escaped), 1),
-        # 2. Prefix matches on person name & surname
-        (ilike_prefix(Member.first_name, prefix), 2),
-        (ilike_prefix(Member.last_name, prefix), 3),
-        (ilike_prefix(full_name_first_last, prefix), 4),
-        (ilike_prefix(Member.profile_data["full_name"].astext, prefix), 4),
-        # 3. Word-start matches on full name / surname
-        (ilike_word_prefix(Member.first_name, word_prefix), 5),
-        (ilike_word_prefix(Member.last_name, word_prefix), 5),
-        (ilike_word_prefix(full_name_first_last, word_prefix), 5),
-        (ilike_word_prefix(Member.profile_data["full_name"].astext, word_prefix), 5),
-        # 4. Spouse name prefix / word-start
-        (ilike_prefix(Member.profile_data["spouse_name"].astext, prefix), 6),
-        (spouse_name_prefix_exists, 6),
-        (ilike_word_prefix(Member.profile_data["spouse_name"].astext, word_prefix), 7),
-        (spouse_name_word_exists, 7),
-        # 5. City / state / area prefix
-        (ilike_prefix(Location.city, prefix), 8),
-        (ilike_prefix(Member.profile_data["city"].astext, prefix), 8),
-        (ilike_prefix(Location.name, prefix), 8),
-        (ilike_prefix(Location.area, prefix), 9),
-        (ilike_prefix(Member.profile_data["area"].astext, prefix), 9),
-        (ilike_prefix(Location.state, prefix), 10),
-        (ilike_prefix(Member.profile_data["state"].astext, prefix), 10),
-        # 6. Group / membership / phone prefix
-        (ilike_prefix(SocialGroup.name, prefix), 11),
-        (ilike_prefix(SocialGroup.group_id, prefix), 11),
-        (ilike_prefix(Member.profile_data["social_group_name"].astext, prefix), 11),
-        (ilike_prefix(Member.membership_number, prefix), 12),
-        (or_(*phone_prefix_conditions(Member.contact_phone, clean_q)), 12),
-        (or_(*phone_prefix_conditions(Member.profile_data["spouse_mobile"].astext, clean_q)), 13),
-        # 7. Substring matches on person, spouse, city, phone, group
-        (ilike_contains(Member.first_name, contains), 14),
-        (ilike_contains(Member.last_name, contains), 15),
-        (ilike_contains(full_name_first_last, contains), 16),
-        (ilike_contains(Member.profile_data["full_name"].astext, contains), 16),
-        (ilike_contains(Member.profile_data["spouse_name"].astext, contains), 17),
-        (spouse_name_exists, 17),
-        (ilike_contains(Location.city, contains), 18),
-        (ilike_contains(Member.profile_data["city"].astext, contains), 18),
-        (ilike_contains(Location.state, contains), 19),
-        (or_(*phone_match_conditions(Member.contact_phone, clean_q)), 20),
-        (or_(*phone_match_conditions(Member.profile_data["spouse_mobile"].astext, clean_q)), 21),
-        (spouse_phone_exists, 21),
-        (ilike_contains(Member.membership_number, contains), 22),
-        (ilike_contains(SocialGroup.name, contains), 23),
-        else_=30,
+    full_name_first_last = func.concat(
+        Member.first_name, " ", func.coalesce(Member.last_name, "")
+    )
+    score_expr = sum((_member_token_score(t) for t in tokens[:6]), 0)
+
+    # Tier 4 bonus: both first_name and last_name match across multi-word tokens
+    if len(tokens) >= 2:
+        first_any = or_(
+            *(
+                or_(
+                    contains_variants(Member.first_name, t),
+                    contains_variants(Member.first_name_hi, t),
+                )
+                for t in tokens[:6]
+            )
+        )
+        last_any = or_(
+            *(
+                or_(
+                    contains_variants(Member.last_name, t),
+                    contains_variants(Member.last_name_hi, t),
+                )
+                for t in tokens[:6]
+            )
+        )
+        score_expr = score_expr + case((and_(first_any, last_any), 3000), else_=0)
+
+    # Full-phrase exact/prefix boost
+    score_expr = score_expr + case(
+        (exact_variants(full_name_first_last, clean_q), 4000),
+        (exact_variants(Member.profile_data["full_name"].astext, clean_q), 4000),
+        (prefix_variants(full_name_first_last, clean_q), 2000),
+        else_=0,
     )
 
-    return where_condition, rank_expr
+    return where_condition, score_expr
+
+
+def find_matched_spouse_name(member: Member, query: str | None) -> str | None:
+    """Return the matched spouse name if ``query`` matched spouse name or spouse mobile."""
+    tokens = tokenize_search_query(query)
+    if not tokens:
+        return None
+
+    prof = member.profile_data if isinstance(member.profile_data, dict) else {}
+    spouses: list[tuple[str, str]] = []
+    direct_name = (prof.get("spouse_name") or "").strip()
+    direct_phone = digits_only(prof.get("spouse_mobile"))
+    if direct_name or direct_phone:
+        spouses.append((direct_name, direct_phone))
+
+    for fm in getattr(member, "family_members", None) or ():
+        if is_spouse_relationship(getattr(fm, "relationship_type", None)):
+            fname = (fm.name or fm.name_hi or "").strip()
+            fphone = digits_only(fm.contact_phone)
+            if fname or fphone:
+                spouses.append((fname, fphone))
+
+    if not spouses:
+        return None
+
+    for sp_name, sp_phone in spouses:
+        name_latin = build_search_latin_text(sp_name)
+        name_words = split_words(sp_name) + split_words(name_latin)
+        name_phonetics = {
+            phonetic_key(w) for w in name_words if len(phonetic_key(w)) >= 2
+        }
+
+        for tok in tokens:
+            matched_tok = False
+            tok_lower = tok.lower()
+            # Name match (direct, transliterated, or phonetic)
+            if sp_name:
+                for variant in query_token_variants(tok):
+                    v_low = variant.lower()
+                    if v_low in sp_name.lower() or v_low in name_latin:
+                        matched_tok = True
+                        break
+                if not matched_tok:
+                    qp = query_token_phonetic(tok)
+                    if qp and qp in name_phonetics:
+                        matched_tok = True
+            # Phone digits match (len >= 3)
+            if not matched_tok and sp_phone:
+                d = digits_only(tok)
+                if len(d) >= 3:
+                    if d in sp_phone or (d.startswith("91") and len(d) > 10 and d[2:] in sp_phone):
+                        matched_tok = True
+            if matched_tok:
+                return sp_name or None
+    return None
 
 
 class MemberRepository(BaseRepository[Member]):
@@ -631,13 +976,19 @@ class MemberRepository(BaseRepository[Member]):
 
     async def get_by_user_id(self, user_id) -> Member | None:
         result = await self.session.execute(
-            select(Member).where(Member.user_id == user_id)
+            select(Member).where(
+                Member.user_id == user_id,
+                Member.is_deleted.is_(False),
+            )
         )
         return result.scalar_one_or_none()
 
     async def get_by_membership_number(self, number: str) -> Member | None:
         result = await self.session.execute(
-            select(Member).where(Member.membership_number == number)
+            select(Member).where(
+                Member.membership_number == number,
+                Member.is_deleted.is_(False),
+            )
         )
         return result.scalar_one_or_none()
 
@@ -708,7 +1059,8 @@ class MemberRepository(BaseRepository[Member]):
 
         # 1. Check users table
         user_stmt = select(User.id).where(
-            func.trim(User.phone_number).in_(candidates)
+            User.is_deleted.is_(False),
+            func.trim(User.phone_number).in_(candidates),
         )
         if exclude_user_id is not None:
             user_stmt = user_stmt.where(User.id != exclude_user_id)
@@ -783,52 +1135,42 @@ class MemberRepository(BaseRepository[Member]):
         self,
         query: str,
         group_id=None,
+        group_ids: set[UUID] | None = None,
         membership_status: str | None = None,
         group_name: str | None = None,
         designation: str | None = None,
         trustee_only: bool = False,
+        role: RoleName | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Member]:
-        where_cond, rank_expr = _build_member_search_expressions(query)
-        stmt = (
-            select(Member)
-            .outerjoin(Location, Location.id == Member.location_id)
-            .outerjoin(SocialGroup, SocialGroup.id == Member.group_id)
-            .options(*MEMBER_PROFILE_LOADS)
-            .where(Member.is_deleted.is_(False))
+        items, _ = await self.search_detailed(
+            query,
+            group_id=group_id,
+            group_ids=group_ids,
+            membership_status=membership_status,
+            group_name=group_name,
+            designation=designation,
+            trustee_only=trustee_only,
+            role=role,
+            limit=limit,
+            offset=offset,
         )
-        if where_cond is not None:
-            stmt = stmt.where(where_cond)
-        if group_id is not None:
-            stmt = stmt.where(member_group_filter(group_id))
-        if membership_status is not None:
-            stmt = stmt.where(Member.membership_status == membership_status)
-        if group_name:
-            stmt = stmt.where(group_name_filter(group_name))
-        if trustee_only:
-            stmt = stmt.where(post_holder_filter(group_id=group_id))
-        if (designation or "").strip():
-            stmt = stmt.where(designation_filter(designation.strip()))
-
-        if rank_expr is not None:
-            stmt = stmt.order_by(
-                rank_expr.asc(), Member.first_name.asc(), Member.last_name.asc()
-            )
-        else:
-            stmt = stmt.order_by(Member.first_name.asc(), Member.last_name.asc())
-
-        result = await self.session.execute(stmt.limit(limit).offset(offset))
-        return list(result.scalars().all())
+        return items
 
     async def search_detailed(
         self,
         query: str,
         group_id=None,
+        group_ids: set[UUID] | None = None,
         membership_status: str | None = None,
         group_name: str | None = None,
         location: str | None = None,
         member_id=None,
+        designation: str | None = None,
+        trustee_only: bool = False,
+        role: RoleName | None = None,
+        exclude_guests: bool = False,
         limit: int = 20,
         offset: int = 0,
     ) -> tuple[list[Member], int]:
@@ -851,25 +1193,66 @@ class MemberRepository(BaseRepository[Member]):
             stmt = stmt.where(where_cond)
         if group_id is not None:
             stmt = stmt.where(member_group_filter(group_id))
+        if group_ids is not None:
+            stmt = stmt.where(member_groups_filter(group_ids))
         if member_id is not None:
             stmt = stmt.where(Member.id == member_id)
         if membership_status is not None:
             stmt = stmt.where(Member.membership_status == membership_status)
         if group_name:
             stmt = stmt.where(group_name_filter(group_name))
+        if trustee_only:
+            stmt = stmt.where(post_holder_filter(role=role, group_id=group_id))
+        elif role is not None:
+            stmt = stmt.where(
+                _user_role_exists(
+                    frozenset(
+                        {role.value}
+                        | {
+                            lbl
+                            for lbl, res in LEGACY_ROLE_ALIASES.items()
+                            if res is role
+                        }
+                    )
+                )
+            )
+        if (designation or "").strip():
+            stmt = stmt.where(designation_filter(designation.strip()))
+        if exclude_guests:
+            stmt = stmt.where(
+                and_(
+                    or_(
+                        Member.profile_data["tag"].astext.is_(None),
+                        Member.profile_data["tag"].astext != "GUEST",
+                    ),
+                    or_(
+                        Member.profile_data["role"].astext.is_(None),
+                        Member.profile_data["role"].astext != "GUEST",
+                    ),
+                    or_(
+                        Member.user_id.is_(None),
+                        Member.user_id.not_in(
+                            select(User.id)
+                            .join(Role, User.role_id == Role.id)
+                            .where(Role.name == RoleName.GUEST.value)
+                        ),
+                    ),
+                )
+            )
         if location:
             _, _, location_needle, _ = like_patterns(location)
             stmt = stmt.where(
                 or_(
+                    contains_variants(Location.name, location),
+                    contains_variants(Location.city, location),
+                    contains_variants(Location.area, location),
+                    contains_variants(Location.state, location),
+                    contains_variants(SocialGroup.city, location),
+                    contains_variants(SocialGroup.state, location),
+                    contains_variants(Member.profile_data["city"].astext, location),
+                    contains_variants(Member.profile_data["state"].astext, location),
+                    contains_variants(Member.profile_data["area"].astext, location),
                     ilike_contains(Location.name, location_needle),
-                    ilike_contains(Location.city, location_needle),
-                    ilike_contains(Location.area, location_needle),
-                    ilike_contains(Location.state, location_needle),
-                    ilike_contains(SocialGroup.city, location_needle),
-                    ilike_contains(SocialGroup.state, location_needle),
-                    ilike_contains(Member.profile_data["city"].astext, location_needle),
-                    ilike_contains(Member.profile_data["state"].astext, location_needle),
-                    ilike_contains(Member.profile_data["area"].astext, location_needle),
                 )
             )
 
@@ -881,10 +1264,313 @@ class MemberRepository(BaseRepository[Member]):
 
         if rank_expr is not None:
             stmt = stmt.order_by(
-                rank_expr.asc(), Member.first_name.asc(), Member.last_name.asc()
+                rank_expr.desc(),
+                Member.first_name.asc(),
+                Member.last_name.asc(),
+                Member.id.asc(),
             )
         else:
-            stmt = stmt.order_by(Member.first_name.asc(), Member.last_name.asc())
+            stmt = stmt.order_by(
+                Member.first_name.asc(), Member.last_name.asc(), Member.id.asc()
+            )
+
+        result = await self.session.execute(stmt.limit(limit).offset(offset))
+        return list(result.scalars().all()), int(total)
+
+    @staticmethod
+    def _trustee_term_condition(term: str):
+        _, prefix, contains, _ = like_patterns(term)
+        full_name = func.concat(Member.first_name, " ", func.coalesce(Member.last_name, ""))
+        role_match = (
+            select(User.id)
+            .join(Role, Role.id == User.role_id)
+            .where(
+                User.id == Member.user_id,
+                User.is_deleted.is_(False),
+                ilike_contains(Role.name, contains),
+            )
+            .exists()
+        )
+        sg_sec = aliased(SocialGroup)
+        sec_group_match = (
+            select(MemberGroupMembership.id)
+            .join(sg_sec, sg_sec.id == MemberGroupMembership.group_id)
+            .where(
+                MemberGroupMembership.member_id == Member.id,
+                sg_sec.is_deleted.is_(False),
+                or_(
+                    contains_variants(sg_sec.name, term),
+                    contains_variants(sg_sec.name_hi, term),
+                    contains_variants(sg_sec.city, term),
+                ),
+            )
+            .exists()
+        )
+        conds = [
+            contains_variants(Member.first_name, term),
+            contains_variants(Member.last_name, term),
+            contains_variants(Member.first_name_hi, term),
+            contains_variants(Member.last_name_hi, term),
+            contains_variants(full_name, term),
+            contains_variants(Member.profile_data["full_name"].astext, term),
+            contains_variants(Member.post_holder_title, term),
+            contains_variants(Member.profile_data["group_designation"].astext, term),
+            role_match,
+            contains_variants(Location.city, term),
+            contains_variants(Location.name, term),
+            contains_variants(Member.profile_data["city"].astext, term),
+            contains_variants(SocialGroup.name, term),
+            contains_variants(SocialGroup.name_hi, term),
+            contains_variants(SocialGroup.city, term),
+            contains_variants(Member.profile_data["social_group_name"].astext, term),
+            sec_group_match,
+            *phone_match_conditions(Member.contact_phone, term, min_digits=3),
+            *phone_match_conditions(Member.search_phone_digits, term, min_digits=3),
+            ilike_contains(Member.contact_email, contains),
+            ilike_contains(Member.membership_number, contains),
+            contains_variants(Member.search_latin, term),
+            ilike_prefix(cast(Member.id, String), prefix),
+        ]
+        for ph_col in (Member.search_phonetic, Location.search_phonetic, SocialGroup.search_phonetic):
+            ph = phonetic_match_condition(ph_col, term)
+            if ph is not None:
+                conds.append(ph)
+        return or_(*conds)
+
+    @classmethod
+    def _trustee_token_score(cls, term: str):
+        _, _, contains, _ = like_patterns(term)
+        full_name = func.concat(Member.first_name, " ", func.coalesce(Member.last_name, ""))
+        role_prefix = (
+            select(User.id)
+            .join(Role, Role.id == User.role_id)
+            .where(User.id == Member.user_id, ilike_prefix(Role.name, f"{term}%"))
+            .exists()
+        )
+        role_word = (
+            select(User.id)
+            .join(Role, Role.id == User.role_id)
+            .where(User.id == Member.user_id, word_start_variants(Role.name, term))
+            .exists()
+        )
+        role_sub = (
+            select(User.id)
+            .join(Role, Role.id == User.role_id)
+            .where(User.id == Member.user_id, ilike_contains(Role.name, contains))
+            .exists()
+        )
+        shorter_first = 40 - func.least(func.length(func.coalesce(Member.first_name, "")), 40)
+        shorter_last = 40 - func.least(func.length(func.coalesce(Member.last_name, "")), 40)
+
+        cases = [
+            # 1. First name prefix (+ shorter name bonus)
+            (
+                or_(
+                    prefix_variants(Member.first_name, term),
+                    prefix_variants(Member.first_name_hi, term),
+                ),
+                10000 + shorter_first,
+            ),
+            # 2. Last name prefix (+ shorter name bonus)
+            (
+                or_(
+                    prefix_variants(Member.last_name, term),
+                    prefix_variants(Member.last_name_hi, term),
+                ),
+                9000 + shorter_last,
+            ),
+            # 3. designation, role prefix -> word-start
+            (
+                or_(
+                    prefix_variants(Member.post_holder_title, term),
+                    prefix_variants(Member.profile_data["group_designation"].astext, term),
+                    role_prefix,
+                ),
+                8200,
+            ),
+            (
+                or_(
+                    word_start_variants(Member.post_holder_title, term),
+                    word_start_variants(Member.profile_data["group_designation"].astext, term),
+                    role_word,
+                ),
+                8000,
+            ),
+            # 4. city prefix -> word-start
+            (
+                or_(
+                    prefix_variants(Location.city, term),
+                    prefix_variants(Location.name, term),
+                    prefix_variants(Member.profile_data["city"].astext, term),
+                ),
+                7200,
+            ),
+            (
+                or_(
+                    word_start_variants(Location.city, term),
+                    word_start_variants(Location.name, term),
+                    word_start_variants(Member.profile_data["city"].astext, term),
+                ),
+                7000,
+            ),
+            # 5. group_name prefix -> word-start
+            (
+                or_(
+                    prefix_variants(SocialGroup.name, term),
+                    prefix_variants(SocialGroup.name_hi, term),
+                    prefix_variants(Member.profile_data["social_group_name"].astext, term),
+                ),
+                6200,
+            ),
+            (
+                or_(
+                    word_start_variants(SocialGroup.name, term),
+                    word_start_variants(SocialGroup.name_hi, term),
+                    word_start_variants(Member.profile_data["social_group_name"].astext, term),
+                ),
+                6000,
+            ),
+            # 6. full_name substring
+            (
+                or_(
+                    contains_variants(Member.first_name, term),
+                    contains_variants(Member.last_name, term),
+                    contains_variants(full_name, term),
+                    contains_variants(Member.profile_data["full_name"].astext, term),
+                ),
+                5000,
+            ),
+            # 7. designation, role substring
+            (
+                or_(
+                    contains_variants(Member.post_holder_title, term),
+                    contains_variants(Member.profile_data["group_designation"].astext, term),
+                    role_sub,
+                ),
+                4500,
+            ),
+            # 8. city, group_name substring
+            (
+                or_(
+                    contains_variants(Location.city, term),
+                    contains_variants(Location.name, term),
+                    contains_variants(Member.profile_data["city"].astext, term),
+                    contains_variants(SocialGroup.name, term),
+                    contains_variants(SocialGroup.name_hi, term),
+                    contains_variants(Member.profile_data["social_group_name"].astext, term),
+                ),
+                4000,
+            ),
+            # 9. contact_phone, contact_email substring
+            (
+                or_(
+                    *phone_match_conditions(Member.contact_phone, term, min_digits=3),
+                    *phone_match_conditions(Member.search_phone_digits, term, min_digits=3),
+                    ilike_contains(Member.contact_email, contains),
+                ),
+                3500,
+            ),
+        ]
+        # 10. Phonetic fallback on full_name, city
+        ph_conds = [
+            c
+            for c in (
+                phonetic_match_condition(Member.search_phonetic, term),
+                phonetic_match_condition(Location.search_phonetic, term),
+            )
+            if c is not None
+        ]
+        if ph_conds:
+            cases.append((or_(*ph_conds), 2000))
+        return case(*cases, else_=100)
+
+    async def trustees_search_detailed(
+        self,
+        query: str | None = None,
+        *,
+        group_id=None,
+        match_any_group: bool = False,
+        is_current: bool | None = None,
+        role: RoleName | None = None,
+        designation: str | None = None,
+        location: str | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> tuple[list[Member], int]:
+        """List or search post holders/trustees with role-priority idle sorting and 10-tier relevance ranking."""
+        stmt = (
+            select(Member)
+            .outerjoin(Location, Location.id == Member.location_id)
+            .outerjoin(SocialGroup, SocialGroup.id == Member.group_id)
+            .options(*MEMBER_PROFILE_LOADS)
+            .where(Member.is_deleted.is_(False))
+        )
+        if group_id is not None and match_any_group:
+            stmt = stmt.where(member_group_filter(group_id))
+            stmt = stmt.where(post_holder_filter(role))
+        else:
+            if group_id is not None:
+                stmt = stmt.where(member_group_filter(group_id))
+            stmt = stmt.where(post_holder_filter(role, group_id=group_id))
+
+        if is_current is not None:
+            current_status = "APPROVED"
+            stmt = stmt.where(
+                Member.membership_status == current_status
+                if is_current
+                else Member.membership_status != current_status
+            )
+        if (designation or "").strip():
+            stmt = stmt.where(designation_filter(designation.strip()))
+        if location:
+            stmt = stmt.where(
+                or_(
+                    contains_variants(Location.city, location),
+                    contains_variants(Location.name, location),
+                    contains_variants(Member.profile_data["city"].astext, location),
+                    contains_variants(SocialGroup.city, location),
+                )
+            )
+
+        tokens = tokenize_search_query(query)
+        rank_expr = None
+        if tokens:
+            clean_q = " ".join(tokens)
+            where_cond = combine_token_search(
+                self._trustee_term_condition(clean_q),
+                tokens,
+                self._trustee_term_condition,
+            )
+            stmt = stmt.where(where_cond)
+            rank_expr = sum((self._trustee_token_score(t) for t in tokens[:6]), 0)
+
+        idle_role_rank = case(
+            (_user_role_exists(_TRUSTEE_ROLE_LABELS_BY_ROLE[RoleName.SUPER_ADMIN]), 0),
+            (_user_role_exists(_TRUSTEE_ROLE_LABELS_BY_ROLE[RoleName.GROUP_ADMIN]), 1),
+            else_=2,
+        )
+
+        total = (
+            await self.session.execute(
+                select(func.count()).select_from(stmt.subquery())
+            )
+        ).scalar_one()
+
+        if rank_expr is not None:
+            stmt = stmt.order_by(
+                rank_expr.desc(),
+                idle_role_rank.asc(),
+                Member.first_name.asc(),
+                Member.last_name.asc(),
+                Member.id.asc(),
+            )
+        else:
+            stmt = stmt.order_by(
+                idle_role_rank.asc(),
+                Member.first_name.asc(),
+                Member.last_name.asc(),
+                Member.id.asc(),
+            )
 
         result = await self.session.execute(stmt.limit(limit).offset(offset))
         return list(result.scalars().all()), int(total)

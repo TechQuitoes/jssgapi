@@ -476,16 +476,18 @@ async def list_my_annual_fees(
     db: DBSession,
     billing_period: str | None = Query(default=None),
     search: str | None = Query(default=None, max_length=200),
+    q: str | None = Query(default=None, max_length=200),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ):
     """Mobile App (GPay/PhonePe style): only the logged-in Group/Super Admin's own group annual fee receipts."""
     service = PaymentService(db)
+    effective_search = search if search is not None else q
     items, pagination = await service.list_annual_fee_payments(
         user=current_user,
         my_only=True,
         billing_period=billing_period,
-        search=search,
+        search=effective_search,
         page=page,
         page_size=page_size,
     )

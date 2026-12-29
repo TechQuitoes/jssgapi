@@ -22,6 +22,7 @@ from app.core.exceptions import (
     ConflictException,
     ForbiddenException,
     NotFoundException,
+    UnauthorizedException,
 )
 from app.core.permissions import Permission
 from app.core.redis import (
@@ -34,13 +35,16 @@ from app.core.scope import (
     assert_group_access,
     get_access_scope,
     get_admin_scope,
+    member_group_ids,
     member_in_group,
 )
 from app.core.security import hash_password
 from app.dependencies import CurrentUser, DBSession, OptionalUser, require_permission
 from app.models.group import GroupMemberCounter, SocialGroup
 from app.models.member import Member
+from app.models.member_group import GroupMember
 from app.models.user import Role, User
+from app.utils.helpers import sanitize_search_query
 from app.repositories.group_repository import GroupRepository
 from app.repositories.member_repository import (
     MEMBER_PROFILE_LOADS,
@@ -63,6 +67,12 @@ from app.services.group_id_service import (
     _is_membership_number_violation,
     next_group_id,
     resolve_city,
+)
+from app.services.group_status_service import (
+    active_group_conditions,
+    filter_active_group_ids,
+    is_group_active,
+    revoke_tokens_for_deactivated_group,
 )
 from app.services.sheet_groups_service import read_sheet_groups
 from app.utils.helpers import split_full_name
@@ -271,6 +281,11 @@ async def list_groups(
     db: DBSession,
     current_user: OptionalUser,
     query: str | None = Query(default=None, max_length=200),
+    q: str | None = Query(default=None, max_length=200),
+    search: str | None = Query(default=None, max_length=200),
+    city: str | None = Query(default=None, max_length=100),
+    category: str | None = Query(default=None, max_length=100),
+    my_groups_only: bool = Query(default=False),
     status: str | None = Query(default=None),
     source: str = Query(
         default="db",
@@ -288,30 +303,57 @@ async def list_groups(
 ):
     """Groups, either the stored ``social_groups`` rows or the free-text group
     names read from the registration sheet (``source=sheets``).
-
-    The sheet source answers with ``{"id", "name", "field"}`` items, is
-    de-duplicated and sorted by name, and ignores ``status``/paging - it is a
-    picker's option list, not a paged resource. This endpoint is public; when
-    an authenticated GROUP_ADMIN calls it, the database source still shows only
-    its own group.
     """
-    # Picker's option list or paged resource.
+    raw_query = query if query is not None else (q if q is not None else search)
+    clean_query = sanitize_search_query(raw_query) if raw_query else ""
+    clean_city = (city or "").strip() or None
+    clean_category = (category or "").strip() or None
+
+    if my_groups_only and current_user is None:
+        raise UnauthorizedException("Authentication required for my_groups_only")
+
+    caller_role = (
+        resolve_role_name(current_user.role.name)
+        if current_user is not None and current_user.role is not None
+        else None
+    )
+    active_only = caller_role is not RoleName.SUPER_ADMIN
+
+    user_group_ids: set[UUID] | None = None
+    if my_groups_only and current_user is not None:
+        user_group_ids = set()
+        if current_user.group_id is not None:
+            user_group_ids.add(current_user.group_id)
+        scope = await get_access_scope(db, current_user)
+        if scope.group_id is not None:
+            user_group_ids.add(scope.group_id)
+        if scope.member_id is not None:
+            user_group_ids.update(
+                await member_group_ids(db, scope.member_id, active_only=active_only)
+            )
+        gm_res = await db.execute(
+            select(GroupMember.group_id).where(GroupMember.user_id == current_user.id)
+        )
+        user_group_ids.update(gm_res.scalars().all())
+        if active_only:
+            user_group_ids = await filter_active_group_ids(db, user_group_ids)
+
     cache_key = (
         f"cache:groups:src:{source}:field:{field or 'all'}:status:{status or 'all'}:"
-        f"q:{query or 'all'}:page:{page}:size:{page_size}"
+        f"active:{active_only}:city:{clean_city or 'all'}:cat:{clean_category or 'all'}:"
+        f"myg:{my_groups_only}:uid:{current_user.id if (my_groups_only and current_user) else 'any'}:"
+        f"q:{clean_query or 'all'}:page:{page}:size:{page_size}"
     )
     cached = await redis_client.get_json(cache_key)
     if cached is not None:
         return cached
 
     if source == "sheets":
-        # Reading the sheet is a network call on Google's side, so it runs in a
-        # worker thread instead of blocking the event loop.
         sheet_items = await asyncio.to_thread(read_sheet_groups)
         if field is not None:
             sheet_items = [i for i in sheet_items if i["field"] == field]
-        if query:
-            needle = query.strip().casefold()
+        if clean_query:
+            needle = clean_query.casefold()
             sheet_items = [i for i in sheet_items if needle in i["name"].casefold()]
         res = ok("Groups fetched successfully", sheet_items)
         await redis_client.set_json(cache_key, res, ttl=900)
@@ -319,40 +361,52 @@ async def list_groups(
 
     repo = GroupRepository(db)
 
-    # All authenticated roles (Group Admin, Member, Super Admin) see all groups.
-    # Only restrict by explicit query param if provided.
-    visible_group = None  # no role-based restriction
-    if query:
-        groups = await repo.search(
-            query,
-            group_id=visible_group,
+    if clean_query or clean_city or clean_category or my_groups_only:
+        rows, total = await repo.search_detailed(
+            clean_query or None,
+            group_ids=user_group_ids,
+            status=status,
+            city=clean_city,
+            category=clean_category,
+            active_only=active_only,
+            include_members=False,
             limit=page_size,
             offset=(page - 1) * page_size,
         )
+        groups = [row[0] for row in rows]
         serialized_groups = await _serialize_groups_with_counts(repo, groups)
-        res = ok(
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+        res = paginated(
             "Groups fetched successfully",
             serialized_groups,
+            {
+                "page": page,
+                "page_size": page_size,
+                "total": total,
+                "total_pages": total_pages,
+            },
         )
         await redis_client.set_json(cache_key, res, ttl=900)
         return res
-    # A deleted group is soft-deleted (`is_deleted=True`); keep it out of the
-    # listing so the panel's group directory reflects the deletion.
+
     stmt = select(SocialGroup).where(SocialGroup.is_deleted.is_(False))
+    if active_only:
+        stmt = stmt.where(*active_group_conditions())
     filters: dict[str, Any] = {
         k: v for k, v in {"status": status}.items() if v is not None
     }
-    if visible_group is not None:
-        filters["id"] = visible_group
     stmt = repo.apply_filters(stmt, filters)
     total = (
         await db.execute(select(func.count()).select_from(stmt.subquery()))
     ).scalar_one()
     result = await db.execute(
-        stmt.order_by(SocialGroup.name).limit(page_size).offset((page - 1) * page_size)
+        stmt.order_by(SocialGroup.name.asc(), SocialGroup.id.asc())
+        .limit(page_size)
+        .offset((page - 1) * page_size)
     )
     items = list(result.scalars().all())
     serialized_items = await _serialize_groups_with_counts(repo, items)
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
     res = paginated(
         "Groups fetched successfully",
         serialized_items,
@@ -360,7 +414,7 @@ async def list_groups(
             "page": page,
             "page_size": page_size,
             "total": total,
-            "total_pages": (total + page_size - 1) // page_size,
+            "total_pages": total_pages,
         },
     )
     await redis_client.set_json(cache_key, res, ttl=900)
@@ -403,6 +457,7 @@ async def create_group(body: SocialGroupCreate, db: DBSession):
     values = body.model_dump(
         exclude={"group_id", "admin_name", "admin_phone_number", "admin_password"}
     )
+    _sync_group_active_fields(values)
     values["state"] = city.state
     values["city"] = city.city
     try:
@@ -469,8 +524,9 @@ async def get_group(group_id: UUID, db: DBSession, current_user: CurrentUser):
     if group is None:
         raise NotFoundException("Group", str(group_id))
     scope = await get_access_scope(db, current_user)
-    if not scope.unrestricted and scope.group_id != group_id:
-        raise NotFoundException("Group", str(group_id))
+    if not scope.unrestricted:
+        if not is_group_active(group) or scope.group_id != group_id:
+            raise NotFoundException("Group", str(group_id))
     counts = await repo.get_member_counts([group.id])
     post_holders = await repo.get_post_holder_counts([group.id])
     out = SocialGroupOut.model_validate(group)
@@ -493,7 +549,9 @@ async def list_group_members(
     if group is None:
         raise NotFoundException("Group", str(group_id))
     scope = await get_access_scope(db, current_user)
-    if not scope.unrestricted and scope.group_id != group_id:
+    if not scope.unrestricted and (
+        not is_group_active(group) or scope.group_id != group_id
+    ):
         # Reported as missing rather than forbidden, matching GET /groups/{id}.
         raise NotFoundException("Group", str(group_id))
 
@@ -888,6 +946,25 @@ async def remove_group_member(
     return ok("Member removed from group")
 
 
+def _sync_group_active_fields(values: dict[str, Any]) -> None:
+    """Keep ``is_active`` and ``status`` consistent regardless of which field a caller sends."""
+    has_is_active = "is_active" in values and values["is_active"] is not None
+    has_status = "status" in values and values["status"] is not None
+
+    if has_status:
+        normalized = str(values["status"]).strip().upper()
+        if not normalized:
+            raise BadRequestException("status cannot be empty")
+        values["status"] = normalized
+        if not has_is_active:
+            values["is_active"] = normalized == "ACTIVE"
+    if has_is_active:
+        active_flag = bool(values["is_active"])
+        values["is_active"] = active_flag
+        if not has_status:
+            values["status"] = "ACTIVE" if active_flag else "INACTIVE"
+
+
 @router.patch("/{group_id}", dependencies=[UPDATE])
 async def update_group(
     group_id: UUID, body: SocialGroupUpdate, current_user: CurrentUser, db: DBSession
@@ -897,7 +974,9 @@ async def update_group(
     if group is None:
         raise NotFoundException("Group", str(group_id))
     await assert_group_access(db, current_user, group.id)
+    was_active = is_group_active(group)
     updates = body.model_dump(exclude_unset=True)
+    _sync_group_active_fields(updates)
     old_name = group.name
     if "state" in updates or "city" in updates:
         state = updates.get("state", group.state)
@@ -910,6 +989,7 @@ async def update_group(
         updates["state"] = place.state
         updates["city"] = place.city
     group = await repo.update(group, **updates)
+    now_active = is_group_active(group)
     if "name" in updates and updates["name"].strip() != old_name:
         await db.execute(
             text(
@@ -918,11 +998,23 @@ async def update_group(
             ),
             {"new_name": f'"{updates["name"].strip()}"', "gid": group.id},
         )
+    revoked_user_ids: list[UUID] = []
+    if was_active and not now_active:
+        revoked_user_ids = await revoke_tokens_for_deactivated_group(db, group.id)
     await AuditService(db).log(
-        AuditAction.GROUP_UPDATE, entity_type="group", entity_id=group.id
+        AuditAction.GROUP_UPDATE,
+        entity_type="group",
+        entity_id=group.id,
+        details={
+            "was_active": was_active,
+            "is_active": now_active,
+            "revoked_user_count": len(revoked_user_ids),
+        },
     )
     await db.flush()
     await invalidate_group_cache()
+    if was_active != now_active:
+        await invalidate_member_cache()
     return ok("Group updated successfully", SocialGroupOut.model_validate(group))
 
 

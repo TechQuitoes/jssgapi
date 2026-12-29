@@ -9,8 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import RoleName, resolve_role_name
 from app.core.exceptions import ForbiddenException
+from app.models.group import SocialGroup
 from app.models.member import Member
 from app.models.member_group import MemberGroupMembership
+from app.services.group_status_service import (
+    active_group_conditions,
+    get_user_group_status,
+)
 
 if TYPE_CHECKING:
     from app.models.user import User
@@ -85,9 +90,15 @@ async def get_access_scope(db: AsyncSession, user: User) -> AccessScope:
         return scope
 
     if role is RoleName.MEMBER:
+        status = await get_user_group_status(db, user)
+        effective_group_id = (
+            status.effective_primary.id
+            if status.effective_primary is not None
+            else None
+        )
         scope = AccessScope(
             unrestricted=False,
-            group_id=group_id,
+            group_id=effective_group_id,
             member_id=member.id if member is not None else None,
         )
         user._cached_access_scope = scope
@@ -157,12 +168,17 @@ async def assert_group_access(
         raise ForbiddenException("Operation is limited to your own group")
 
 
-async def member_group_ids(db: AsyncSession, member_id: UUID) -> set[UUID]:
-    result = await db.execute(
-        select(MemberGroupMembership.group_id).where(
-            MemberGroupMembership.member_id == member_id
-        )
+async def member_group_ids(
+    db: AsyncSession, member_id: UUID, *, active_only: bool = True
+) -> set[UUID]:
+    stmt = select(MemberGroupMembership.group_id).where(
+        MemberGroupMembership.member_id == member_id
     )
+    if active_only:
+        stmt = stmt.join(
+            SocialGroup, SocialGroup.id == MemberGroupMembership.group_id
+        ).where(*active_group_conditions())
+    result = await db.execute(stmt)
     return set(result.scalars().all())
 
 

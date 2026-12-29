@@ -54,6 +54,7 @@ from app.services.event_image_service import (
     ImageUpload,
 )
 from app.services.event_service import EventService, apply_timing, resolve_host_defaults
+from app.services.group_status_service import filter_active_group_ids
 from app.utils.event_datetime import combine_local, get_app_tz, time_frame_bounds
 
 router = APIRouter(prefix="/events", tags=["Events"])
@@ -70,11 +71,18 @@ def _upper(value: Any) -> Any:
     return value.strip().upper() if isinstance(value, str) else value
 
 
+def _normalize_time_frame(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    upper = value.strip().upper()
+    return "FUTURE" if upper == "CURRENT" else upper
+
+
 #: ``?time_frame=past|upcoming|future`` - the bucket an event sits in.
 TimeFrameQuery = Annotated[
     EventTimeFrame | None,
-    BeforeValidator(_upper),
-    Query(description="PAST, UPCOMING (within 7 days) or FUTURE"),
+    BeforeValidator(_normalize_time_frame),
+    Query(description="PAST, UPCOMING (within 7 days) or FUTURE (alias CURRENT)"),
 ]
 
 #: ``?event_type=ANNUAL`` - the kind of programme an event is.
@@ -141,7 +149,7 @@ async def _effective_member_group_ids(
                 if m.group_id is not None:
                     effective.add(m.group_id)
                 effective.update(await member_group_ids(db, m.id))
-    return effective
+    return await filter_active_group_ids(db, effective)
 
 
 async def _read_scope(
@@ -162,15 +170,16 @@ async def _read_scope(
         return ReadScope(group_ids=None, include_ungrouped=True)
 
     if role is RoleName.GROUP_ADMIN:
-        if access.group_id is None:
-            return ReadScope(group_ids=set(), include_ungrouped=True)
-        if requested_group_id is not None and requested_group_id != access.group_id:
-            raise ForbiddenException("Operation is limited to your own group")
-        include_ungrouped = requested_group_id is None
-        return ReadScope(
-            group_ids={access.group_id},
-            include_ungrouped=include_ungrouped,
+        effective = await _effective_member_group_ids(
+            db, access.group_id, access.member_id, current_user
         )
+        if not effective and access.group_id is None:
+            return ReadScope(group_ids=set(), include_ungrouped=True)
+        if requested_group_id is not None and requested_group_id not in effective:
+            raise ForbiddenException("Operation is limited to your own group")
+        if requested_group_id is not None:
+            return ReadScope(group_ids={requested_group_id}, include_ungrouped=False)
+        return ReadScope(group_ids=effective, include_ungrouped=True)
 
     if role is RoleName.MEMBER:
         effective = await _effective_member_group_ids(
@@ -313,6 +322,7 @@ async def list_events(
     time_frame: TimeFrameQuery = None,
     event_type: EventTypeQuery = None,
     search: str | None = Query(default=None, max_length=255),
+    q: str | None = Query(default=None, max_length=255),
     order: str = Query(default="desc", pattern="^(asc|desc)$"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
@@ -326,6 +336,7 @@ async def list_events(
     repo = EventRepository(db)
     scope = await _read_scope(db, current_user, group_id)
     now, window_end = time_frame_bounds()
+    effective_search = search if search is not None else q
 
     total = await repo.count_filtered(
         group_ids=scope.group_ids,
@@ -333,7 +344,7 @@ async def list_events(
         public_only=scope.public_only,
         time_frame=time_frame,
         event_type=event_type,
-        search=search,
+        search=effective_search,
         now=now,
         window_end=window_end,
     )
@@ -343,7 +354,7 @@ async def list_events(
         public_only=scope.public_only,
         time_frame=time_frame,
         event_type=event_type,
-        search=search,
+        search=effective_search,
         now=now,
         window_end=window_end,
         order=order,

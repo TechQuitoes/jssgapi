@@ -69,11 +69,14 @@ class SocialGroup(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
     )
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    category: Mapped[str | None] = mapped_column(String(100), nullable=True)
     location_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("locations.id", ondelete="SET NULL"),
         nullable=True,
     )
+    search_latin: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_phonetic: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     location: Mapped[Location | None] = relationship(back_populates="groups")
     members: Mapped[list[Member]] = relationship(back_populates="group")

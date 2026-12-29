@@ -30,6 +30,10 @@ from app.schemas.user import (
 )
 from app.services import member_group_service as memberships
 from app.services.audit_service import AuditService
+from app.services.member_deletion_service import (
+    hard_delete_account,
+    purge_soft_deleted_conflicts,
+)
 from app.utils.validators import normalize_phone_number
 
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -63,7 +67,9 @@ async def list_users(
 ):
     repo = UserRepository(db)
     users = await repo.list_all(limit=page_size, offset=(page - 1) * page_size)
-    total = (await db.execute(select(func.count(User.id)))).scalar_one()
+    total = (
+        await db.execute(select(func.count(User.id)).where(User.is_deleted.is_(False)))
+    ).scalar_one()
     return paginated(
         "Users fetched successfully",
         [UserOut.model_validate(u) for u in users],
@@ -88,6 +94,11 @@ async def create_user(body: UserCreate, db: DBSession):
         in_use, _ = await MemberRepository(db).check_phone_in_use(norm_phone)
         if in_use:
             raise AlreadyExistsException("This phone number is already registered.")
+    await purge_soft_deleted_conflicts(
+        db,
+        phones=[norm_phone] if norm_phone else (),
+        emails=[body.email.strip().lower()] if body.email else (),
+    )
     role = await _resolve_role(db, body.role_name)
     user = await repo.create(
         email=body.email.strip().lower() if body.email else None,
@@ -131,12 +142,14 @@ async def update_user(user_id: UUID, body: UserUpdate, db: DBSession):
         raise BadRequestException("Use PATCH /users/{id}/role to change a user's role")
     if "phone_number" in data and data["phone_number"]:
         norm_phone = normalize_phone_number(data["phone_number"])
+        await purge_soft_deleted_conflicts(db, phones=[norm_phone])
         existing = await repo.get_by_phone(norm_phone)
         if existing and existing.id != user.id:
             raise AlreadyExistsException("This phone number is already registered.")
         data["phone_number"] = norm_phone
     if "email" in data and data["email"]:
         clean_email = data["email"].strip().lower()
+        await purge_soft_deleted_conflicts(db, emails=[clean_email])
         existing = await repo.get_by_email(clean_email)
         if existing and existing.id != user.id:
             raise AlreadyExistsException("This email is already registered.")
@@ -244,10 +257,25 @@ async def admin_reset_password(
 
 
 @router.delete("/{user_id}", dependencies=[MANAGE])
-async def delete_user(user_id: UUID, db: DBSession):
+async def delete_user(user_id: UUID, db: DBSession, current_user: CurrentUser):
     repo = UserRepository(db)
     user = await repo.get_by_id(user_id)
     if user is None:
         raise NotFoundException("User", str(user_id))
-    await repo.delete(user)
+    await AuditService(db).log(
+        AuditAction.USER_DELETE,
+        user_id=current_user.id,
+        entity_type="user",
+        entity_id=user.id,
+        details={"hard_delete": True},
+    )
+    await hard_delete_account(
+        db,
+        user=user,
+        actor_user_id=current_user.id,
+        protect_actor=False,
+        delete_member_record=False,
+    )
+    await invalidate_member_cache()
+    await invalidate_group_cache()
     return ok("User deleted successfully")

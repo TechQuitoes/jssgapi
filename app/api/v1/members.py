@@ -21,25 +21,30 @@ from app.core.scope import (
     assert_member_access,
     get_access_scope,
     get_admin_scope,
+    member_group_ids,
     member_in_group,
 )
 from app.dependencies import CurrentUser, DBSession, require_permission
 from app.models.group import SocialGroup
 from app.models.member import Member
-from app.models.member_group import MemberGroupMembership
+from app.models.member_group import GroupMember, MemberGroupMembership
 from app.models.user import Role, User
 from app.repositories.user_repository import UserRepository
 from app.services.group_id_service import assign_member_id
+from app.utils.helpers import sanitize_search_query
 from app.utils.validators import normalize_phone_number, validate_password
 from app.repositories.member_repository import (
+    LEGACY_ROLE_ALIASES,
     MEMBER_PROFILE_LOADS,
     TRUSTEE_ROLES,
     MemberRepository,
     designation_filter,
+    find_matched_spouse_name,
     group_name_filter,
     is_admin_designation,
     is_recognised_post_holder_designation,
     member_group_filter,
+    member_groups_filter,
     post_holder_filter,
 )
 from app.schemas.member import (
@@ -51,7 +56,16 @@ from app.schemas.member import (
 )
 from app.services import member_group_service as memberships
 from app.services.audit_service import AuditService
-from app.services.member_deletion_service import hard_delete_rejected_account
+from app.services.member_deletion_service import (
+    hard_delete_account,
+    hard_delete_rejected_account,
+    purge_soft_deleted_conflicts,
+)
+from app.services.group_status_service import (
+    active_group_conditions,
+    filter_active_group_ids,
+    is_group_active,
+)
 from app.services.member_photo_service import SLOTS, MemberPhotoService
 from app.services.profile_service import ProfileService
 from app.utils.file_upload import MAX_IMAGE_SIZE
@@ -107,7 +121,12 @@ def _member_out(member: Member) -> MemberOut:
     return out
 
 
-def _member_list_item(member: Member, profiles: ProfileService) -> MemberListItemOut:
+def _member_list_item(
+    member: Member,
+    profiles: ProfileService,
+    *,
+    include_inactive: bool = False,
+) -> MemberListItemOut:
     out_dict = _member_out(member).model_dump()
     prof_dict = profiles.get_profile_dict(member)
     merged = {**out_dict, **prof_dict}
@@ -144,7 +163,9 @@ def _member_list_item(member: Member, profiles: ProfileService) -> MemberListIte
         merged["phone_number"] = member.contact_phone
     if not merged.get("email"):
         merged["email"] = member.contact_email
-    groups, primary_info = profiles.get_member_groups_info(member)
+    groups, primary_info = profiles.get_member_groups_info(
+        member, include_inactive=include_inactive
+    )
     merged["groups"] = groups
     if primary_info.get("group_id"):
         merged["group_id"] = primary_info["group_id"]
@@ -155,13 +176,30 @@ def _member_list_item(member: Member, profiles: ProfileService) -> MemberListIte
         (member.profile_data or {}).get("social_group_association_name")
         or (member.profile_data or {}).get("social_group_name")
     )
-    merged["social_group_association_name"] = (
-        raw_sheet_group or merged.get("social_group_name") or merged.get("group_name")
+    fallback_primary_active = (
+        not include_inactive
+        and bool(primary_info.get("group_id"))
+        and primary_info.get("group_id") != (str(member.group_id) if member.group_id else None)
     )
+    if fallback_primary_active:
+        merged["social_group_association_name"] = primary_info["group_name"]
+    else:
+        merged["social_group_association_name"] = (
+            raw_sheet_group or merged.get("social_group_name") or merged.get("group_name")
+        )
     if not merged.get("social_group_name"):
         merged["social_group_name"] = merged["social_group_association_name"]
     if primary_info.get("membership_number"):
         merged["membership_number"] = primary_info["membership_number"]
+    elif not primary_info and not include_inactive and (
+        (member.group is not None and not is_group_active(member.group))
+        or bool(getattr(member, "group_memberships", None))
+    ):
+        merged["group_id"] = None
+        merged["group_name"] = None
+        merged["social_group_name"] = None
+        merged["social_group_association_name"] = None
+        merged["membership_number"] = None
     merged["tag"] = out_dict.get("tag") or ("GUEST" if (member.profile_data or {}).get("tag") == "GUEST" else "MEMBER")
     return MemberListItemOut(**merged)
 
@@ -170,6 +208,8 @@ def _member_list_item_out(
     member: Member,
     profiles: ProfileService,
     show_profile_complete: bool = True,
+    *,
+    include_inactive: bool = False,
 ) -> MemberListItemOut:
     """Wrapper around ``_member_list_item`` that hides ``is_profile_complete``
     for non-Super Admin callers.
@@ -178,7 +218,9 @@ def _member_list_item_out(
     ``show_profile_complete=False`` (Group Admin, Member) → field set to None
     so it never leaks to the frontend.
     """
-    item = _member_list_item(member, profiles)
+    item = _member_list_item(
+        member, profiles, include_inactive=include_inactive
+    )
     if not show_profile_complete:
         # is_profile_complete visible only to Super Admin in the list view.
         item.is_profile_complete = False  # type: ignore[assignment]
@@ -239,8 +281,16 @@ async def list_members(
     current_user: CurrentUser,
     group_id: UUID | None = Query(default=None),
     group_name: str | None = Query(default=None, max_length=100),
+    my_groups_only: bool = Query(default=False),
     status: str | None = Query(default=None),
     query: str | None = Query(default=None, max_length=200),
+    q: str | None = Query(default=None, max_length=200),
+    search: str | None = Query(default=None, max_length=200),
+    role: str | None = Query(
+        default=None,
+        max_length=50,
+        description="Optional role filter (e.g. GROUP_ADMIN, SUPER_ADMIN).",
+    ),
     trustee_only: bool = Query(
         default=False,
         description="Only the post holders of their group: members whose linked "
@@ -264,74 +314,134 @@ async def list_members(
     repo = MemberRepository(db)
     profiles = ProfileService(db)
     scope = await get_access_scope(db, current_user)
-    # An empty filter means "no group filter", not "groups with an empty name".
+    caller_role = resolve_role_name(current_user.role.name) if current_user.role else None
     group_name = (group_name or "").strip() or None
+    raw_query = query if query is not None else (q if q is not None else search)
+    clean_query = sanitize_search_query(raw_query) if raw_query else ""
 
-    # OLD SCOPE RESTRICTION (commented out - restored if needed):
-    # A caller-supplied group_id may only narrow the result, never widen it: a
-    # GROUP_ADMIN asking for another group is refused rather than redirected.
-    # if group_id is not None and not scope.unrestricted and group_id != scope.group_id:
-    #     raise ForbiddenException("Operation is limited to your own group")
-    # The panel's Group filter passes group_id; without it a SUPER_ADMIN would
-    # get every member no matter which group was picked. A GROUP_ADMIN without
-    # an explicit choice keeps seeing only its own group.
-    # effective_group: UUID | None
-    # if group_id is not None:
-    #     effective_group = group_id
-    # else:
-    #     effective_group = None if scope.unrestricted else scope.group_id
+    resolved_role_filter: RoleName | None = None
+    if (role or "").strip():
+        resolved_role_filter = resolve_role_name(role)
+        if resolved_role_filter is None:
+            raise BadRequestException("Unknown role filter")
 
-    # All roles see all members; filter only when group_id is explicitly passed.
-    effective_group: UUID | None = group_id  # None = no group filter
+    # Enforce status visibility:
+    # - Non-admins (MEMBER) can only ever see APPROVED members.
+    # - Search queries default to APPROVED unless an authorized admin explicitly asks for another status.
+    req_status = status.strip().upper() if status and status.strip() else None
+    if req_status is not None and req_status != MemberStatus.APPROVED.value:
+        if caller_role == RoleName.SUPER_ADMIN:
+            effective_status: str | None = req_status
+            effective_group: UUID | None = group_id
+        elif caller_role == RoleName.GROUP_ADMIN:
+            if group_id is not None and group_id != scope.group_id:
+                raise ForbiddenException("Operation is limited to your own group")
+            effective_status = req_status
+            effective_group = scope.group_id
+        else:
+            raise ForbiddenException("Only admins can view non-approved members")
+    elif req_status == MemberStatus.APPROVED.value:
+        effective_status = MemberStatus.APPROVED.value
+        effective_group = group_id
+    else:
+        # Status omitted: default to APPROVED for non-SUPER_ADMIN callers; SUPER_ADMIN sees all statuses unless passed
+        effective_group = group_id
+        if caller_role != RoleName.SUPER_ADMIN:
+            effective_status = MemberStatus.APPROVED.value
+        else:
+            effective_status = None
+
+    include_inactive = caller_role == RoleName.SUPER_ADMIN
+    my_group_ids: set[UUID] | None = None
+    if my_groups_only:
+        my_group_ids = set()
+        if scope.group_id is not None:
+            my_group_ids.add(scope.group_id)
+        if current_user.group_id is not None:
+            my_group_ids.add(current_user.group_id)
+        if scope.member_id is not None:
+            my_group_ids.update(
+                await member_group_ids(
+                    db, scope.member_id, active_only=not include_inactive
+                )
+            )
+        gm_res = await db.execute(
+            select(GroupMember.group_id).where(GroupMember.user_id == current_user.id)
+        )
+        my_group_ids.update(gm_res.scalars().all())
+        if not include_inactive:
+            my_group_ids = await filter_active_group_ids(db, my_group_ids)
+        if effective_group is not None:
+            my_group_ids = {effective_group} if effective_group in my_group_ids else set()
+
+    if effective_group is not None and not include_inactive:
+        if not await filter_active_group_ids(db, {effective_group}):
+            return paginated(
+                "Members fetched successfully",
+                [],
+                {
+                    "page": page,
+                    "page_size": page_size,
+                    "total": 0,
+                    "total_pages": 0,
+                },
+            )
 
     # profile_completeness is only visible to Super Admin in the list view.
     show_profile_complete = scope.unrestricted
+    tag_clean = tag.strip().upper() if tag and tag.strip() else None
 
     cache_key = (
         f"cache:members:unrestricted:{show_profile_complete}:"
-        f"scope_m:{scope.member_id or 'none'}:scope_g:{scope.group_id or 'none'}:"
-        f"eff_g:{effective_group or 'none'}:gname:{group_name or 'none'}:"
-        f"status:{status or 'all'}:q:{query or 'all'}:trustee:{trustee_only}:"
-        f"desig:{designation or 'all'}:tag:{tag or 'all'}:page:{page}:size:{page_size}"
+        f"uid:{current_user.id if my_groups_only else 'any'}:"
+        f"myg:{my_groups_only}:eff_g:{effective_group or 'none'}:gname:{group_name or 'none'}:"
+        f"status:{effective_status or 'all'}:q:{clean_query or 'all'}:role:{resolved_role_filter.value if resolved_role_filter else 'all'}:"
+        f"trustee:{trustee_only}:desig:{designation or 'all'}:tag:{tag_clean or 'all'}:page:{page}:size:{page_size}"
     )
     cached = await redis_client.get_json(cache_key)
     if cached is not None:
         return cached
 
-    if query:
-        # The search envelope deliberately has no `pagination` key: the panel's
-        # Members page already handles its absence and a search result set is a
-        # single page by contract.
-        members = await repo.search(
-            query,
+    if clean_query:
+        members, total = await repo.search_detailed(
+            clean_query,
             group_id=effective_group,
-            membership_status=status,
+            group_ids=my_group_ids,
+            membership_status=effective_status,
             group_name=group_name,
             designation=designation if (designation or "").strip() else None,
             trustee_only=trustee_only,
+            role=resolved_role_filter,
+            exclude_guests=(tag_clean != "GUEST"),
             limit=page_size,
             offset=(page - 1) * page_size,
         )
-        if tag and tag.strip().upper() == "GUEST":
+        if tag_clean == "GUEST":
             members = [
                 m for m in members
                 if (m.profile_data or {}).get("tag") == "GUEST"
                 or (m.profile_data or {}).get("role") == "GUEST"
             ]
-        else:
-            members = [
-                m for m in members
-                if (m.profile_data or {}).get("tag") != "GUEST"
-                and (m.profile_data or {}).get("role") != "GUEST"
-            ]
-        res = ok(
+        serialized = []
+        for m in members:
+            item = _member_list_item_out(
+                m,
+                profiles,
+                show_profile_complete,
+                include_inactive=include_inactive,
+            )
+            item.matched_spouse_name = find_matched_spouse_name(m, clean_query)
+            serialized.append(item.model_dump(mode="json"))
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 0
+        res = paginated(
             "Members fetched successfully",
-            [
-                _member_list_item_out(m, profiles, show_profile_complete).model_dump(
-                    mode="json"
-                )
-                for m in members
-            ],
+            serialized,
+            {
+                "page": page,
+                "page_size": page_size,
+                "total": total,
+                "total_pages": total_pages,
+            },
         )
         await redis_client.set_json(cache_key, res, ttl=600)
         return res
@@ -347,48 +457,26 @@ async def list_members(
             k: v
             for k, v in {
                 "group_id": effective_group,
-                "membership_status": status,
+                "membership_status": effective_status,
             }.items()
             if v is not None
         },
     )
-    if tag:
-        tag_clean = tag.strip().upper()
-        if tag_clean == "GUEST":
-            stmt = stmt.where(
-                or_(
-                    Member.profile_data["tag"].astext == "GUEST",
-                    Member.profile_data["role"].astext == "GUEST",
-                    Member.user_id.in_(
-                        select(User.id)
-                        .join(Role, User.role_id == Role.id)
-                        .where(Role.name == RoleName.GUEST.value)
-                    ),
-                )
+    if my_group_ids is not None:
+        stmt = stmt.where(member_groups_filter(my_group_ids))
+    if tag_clean == "GUEST":
+        stmt = stmt.where(
+            or_(
+                Member.profile_data["tag"].astext == "GUEST",
+                Member.profile_data["role"].astext == "GUEST",
+                Member.user_id.in_(
+                    select(User.id)
+                    .join(Role, User.role_id == Role.id)
+                    .where(Role.name == RoleName.GUEST.value)
+                ),
             )
-        elif tag_clean == "MEMBER":
-            stmt = stmt.where(
-                and_(
-                    or_(
-                        Member.profile_data["tag"].astext.is_(None),
-                        Member.profile_data["tag"].astext != "GUEST",
-                    ),
-                    or_(
-                        Member.profile_data["role"].astext.is_(None),
-                        Member.profile_data["role"].astext != "GUEST",
-                    ),
-                    or_(
-                        Member.user_id.is_(None),
-                        Member.user_id.not_in(
-                            select(User.id)
-                            .join(Role, User.role_id == Role.id)
-                            .where(Role.name == RoleName.GUEST.value)
-                        ),
-                    ),
-                )
-            )
+        )
     else:
-        # By default: list actual members only, do NOT include guests
         stmt = stmt.where(
             and_(
                 or_(
@@ -411,34 +499,47 @@ async def list_members(
         )
     if group_name:
         stmt = stmt.where(group_name_filter(group_name))
-    # The post-holder listing is the member listing narrowed to administrator
-    # roles and recognised post-holder designations, so the two never drift apart.
     if trustee_only:
-        stmt = stmt.where(post_holder_filter(group_id=effective_group))
+        stmt = stmt.where(post_holder_filter(role=resolved_role_filter, group_id=effective_group))
+    elif resolved_role_filter is not None:
+        labels = {resolved_role_filter.value} | {
+            lbl for lbl, res_role in LEGACY_ROLE_ALIASES.items() if res_role is resolved_role_filter
+        }
+        stmt = stmt.where(
+            Member.user_id.in_(
+                select(User.id)
+                .join(Role, User.role_id == Role.id)
+                .where(func.upper(func.trim(Role.name)).in_(labels))
+            )
+        )
     if (designation or "").strip():
         stmt = stmt.where(designation_filter(designation.strip()))
-    if scope.member_id is not None and scope.group_id is None:
-        stmt = stmt.where(Member.id == scope.member_id)
     total = (
         await db.execute(select(func.count()).select_from(stmt.subquery()))
     ).scalar_one()
     result = await db.execute(
-        stmt.order_by(Member.first_name).limit(page_size).offset((page - 1) * page_size)
+        stmt.order_by(Member.first_name.asc(), Member.last_name.asc(), Member.id.asc())
+        .limit(page_size)
+        .offset((page - 1) * page_size)
     )
     items = list(result.scalars().all())
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 0
     res = paginated(
         "Members fetched successfully",
         [
-            _member_list_item_out(i, profiles, show_profile_complete).model_dump(
-                mode="json"
-            )
+            _member_list_item_out(
+                i,
+                profiles,
+                show_profile_complete,
+                include_inactive=include_inactive,
+            ).model_dump(mode="json")
             for i in items
         ],
         {
             "page": page,
             "page_size": page_size,
             "total": total,
-            "total_pages": (total + page_size - 1) // page_size,
+            "total_pages": total_pages,
         },
     )
     await redis_client.set_json(cache_key, res, ttl=600)
@@ -481,6 +582,18 @@ async def create_member(body: MemberCreate, current_user: CurrentUser, db: DBSes
                     "Contact phone number is already registered or in use "
                     "by another member."
                 )
+
+    purge_phones = [norm_phone]
+    if body.spouse_mobile and body.spouse_mobile.strip():
+        purge_phones.append(normalize_phone_number(body.spouse_mobile.strip()))
+    if body.contact_phone and body.contact_phone.strip():
+        purge_phones.append(normalize_phone_number(body.contact_phone.strip()))
+    purge_emails = (
+        [body.contact_email.strip().lower()]
+        if body.contact_email and body.contact_email.strip()
+        else []
+    )
+    await purge_soft_deleted_conflicts(db, phones=purge_phones, emails=purge_emails)
 
     # Only enforced when the admin links an account; imported community members
     # legitimately have no User at all.
@@ -582,17 +695,18 @@ async def list_social_group_names(db: DBSession, current_user: CurrentUser):
             )
         )
     ).scalars()
-    linked_names = (
-        await db.execute(
-            select(func.distinct(SocialGroup.name))
-            .join(
-                MemberGroupMembership,
-                MemberGroupMembership.group_id == SocialGroup.id,
-            )
-            .join(Member, Member.id == MemberGroupMembership.member_id)
-            .where(*conditions, SocialGroup.is_deleted.is_(False))
+    linked_stmt = (
+        select(func.distinct(SocialGroup.name))
+        .join(
+            MemberGroupMembership,
+            MemberGroupMembership.group_id == SocialGroup.id,
         )
-    ).scalars()
+        .join(Member, Member.id == MemberGroupMembership.member_id)
+        .where(*conditions, SocialGroup.is_deleted.is_(False))
+    )
+    if not scope.unrestricted:
+        linked_stmt = linked_stmt.where(*active_group_conditions())
+    linked_names = (await db.execute(linked_stmt)).scalars()
     # Free-text intake stores the same group under many spellings ("Jssg
     # professional unity", "JSSG PROFESSIONAL UNITY", ...). Collapsing names
     # that differ only by case or padding keeps the Members filter and the
@@ -631,7 +745,9 @@ async def get_member(member_id: UUID, db: DBSession, current_user: CurrentUser):
     # single fetch answers with the same shape as a list item.
     return ok(
         "Member fetched successfully",
-        _member_list_item(member, ProfileService(db)),
+        _member_list_item(
+            member, ProfileService(db), include_inactive=scope.unrestricted
+        ),
     )
 
 
@@ -676,6 +792,13 @@ async def update_member(
         else None
     )
     sent_name = body.full_name.strip() if "full_name" in body.model_fields_set and body.full_name else None
+
+    if norm_phone or sent_email:
+        await purge_soft_deleted_conflicts(
+            db,
+            phones=[norm_phone] if norm_phone else (),
+            emails=[sent_email] if sent_email else (),
+        )
 
     if member.user_id is not None:
         user = await db.get(User, member.user_id)
@@ -1001,27 +1124,29 @@ async def delete_member(member_id: UUID, current_user: CurrentUser, db: DBSessio
     if member is None:
         raise NotFoundException("Member", str(member_id))
     await assert_member_access(db, current_user, member)
-    # Soft delete first: if object storage cannot be reached, the member is
-    # still gone from the API and only an orphan object is left behind.
-    await repo.delete(member)
-    await memberships.detach_member(db, member)
-    if member.user_id:
-        user_repo = UserRepository(db)
-        user = await user_repo.get_by_id(member.user_id)
-        if user:
-            user.group_id = None
-            user.is_active = False
-            user.soft_delete()
-            res = await db.execute(select(Role).where(Role.name == RoleName.MEMBER.value))
-            member_role = res.scalar_one_or_none()
-            if member_role and user.role_id != member_role.id:
-                ga_res = await db.execute(select(Role).where(Role.name == RoleName.GROUP_ADMIN.value))
-                ga_role = ga_res.scalar_one_or_none()
-                if ga_role and user.role_id == ga_role.id:
-                    user.role_id = member_role.id
-            await user_repo.revoke_all_user_tokens(user)
-    await MemberPhotoService(db).remove_all(member)
-    await db.flush()
+
+    member = await _reload_member(db, member.id)
+    linked_user = member.user or (
+        await db.get(User, member.user_id) if member.user_id is not None else None
+    )
+    await AuditService(db).log(
+        AuditAction.MEMBER_DELETE,
+        user_id=current_user.id,
+        entity_type="member",
+        entity_id=member.id,
+        details={
+            "hard_delete": True,
+            "user_id": str(member.user_id) if member.user_id else None,
+        },
+    )
+    await hard_delete_account(
+        db,
+        member=member,
+        user=linked_user,
+        actor_user_id=current_user.id,
+        protect_actor=False,
+        delete_member_record=True,
+    )
     await invalidate_member_cache()
     await invalidate_group_cache()
     return ok("Member deleted successfully")

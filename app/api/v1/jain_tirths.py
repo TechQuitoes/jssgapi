@@ -76,7 +76,10 @@ def _role_of(user: User) -> RoleName | None:
 async def _read_scope(
     db: DBSession, current_user: User, group_id: UUID | None
 ) -> ReadScope:
-    return ReadScope(group_id=group_id)
+    access = await get_access_scope(db, current_user)
+    role = _role_of(current_user)
+    public_only = not access.unrestricted and role != RoleName.GROUP_ADMIN
+    return ReadScope(group_id=group_id, public_only=public_only)
 
 
 def _tirth_out(tirth: JainTirth, image_count: int = 0) -> JainTirthOut:
@@ -124,12 +127,14 @@ async def list_jain_tirths(
     group_id: UUID | None = Query(default=None),
     status: StatusQuery = None,
     search: str | None = Query(default=None, max_length=255),
+    q: str | None = Query(default=None, max_length=255),
     order: str = Query(default="desc", pattern="^(asc|desc)$"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ):
     repo = JainTirthRepository(db)
     scope = await _read_scope(db, current_user, group_id)
+    effective_search = search if search is not None else q
 
     total = await repo.count_filtered(
         group_id=scope.group_id,
@@ -137,7 +142,7 @@ async def list_jain_tirths(
         include_ungrouped=scope.include_ungrouped,
         public_only=scope.public_only,
         status=status,
-        search=search,
+        search=effective_search,
     )
     items = await repo.list_filtered(
         group_id=scope.group_id,
@@ -145,7 +150,7 @@ async def list_jain_tirths(
         include_ungrouped=scope.include_ungrouped,
         public_only=scope.public_only,
         status=status,
-        search=search,
+        search=effective_search,
         order=order,
         limit=page_size,
         offset=(page - 1) * page_size,

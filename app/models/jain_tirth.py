@@ -22,6 +22,8 @@ class JainTirth(Base, UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin):
     location: Mapped[str | None] = mapped_column(Text, nullable=True)
     state: Mapped[str | None] = mapped_column(String(100), nullable=True)
     city: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    search_latin: Mapped[str | None] = mapped_column(Text, nullable=True)
+    search_phonetic: Mapped[str | None] = mapped_column(Text, nullable=True)
     contact_person_name_1: Mapped[str | None] = mapped_column(
         String(255), nullable=True
     )

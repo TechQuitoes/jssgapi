@@ -8,6 +8,7 @@ from app.models.app_setting import AppSetting  # noqa: F401
 from app.models.audit_log import AuditLog  # noqa: F401
 from app.models.base import Base  # noqa: F401
 from app.models.celebration_wish_log import CelebrationWishLog  # noqa: F401
+from app.models.emergency_contact import EmergencyContact  # noqa: F401
 from app.models.event import Event  # noqa: F401
 from app.models.event_group import EventGroup  # noqa: F401
 from app.models.event_image import EventImage  # noqa: F401
@@ -50,4 +51,7 @@ from app.models.receipt import Receipt, ReceiptCounter  # noqa: F401
 from app.models.trustee import Trustee  # noqa: F401
 from app.models.user import Permission, Role, RolePermission, User  # noqa: F401
 from app.models.webhook_event import WebhookEvent  # noqa: F401
+from app.models.search_hooks import register_search_hooks  # noqa: F401
+
+register_search_hooks()
 

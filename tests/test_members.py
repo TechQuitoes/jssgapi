@@ -164,9 +164,9 @@ def test_members_list_search_returns_every_profile_field(
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["success"] is True
-    # The search envelope deliberately omits `pagination`; the panel's Members
-    # page already handles its absence.
-    assert "pagination" not in body
+    assert "pagination" in body
+    assert body["pagination"]["total"] >= len(body["data"])
+    assert body["pagination"]["total_pages"] >= 1
     _assert_items(body["data"])
 
 
@@ -524,3 +524,94 @@ def test_rejecting_guest_hard_deletes_user(client: TestClient, auth: dict) -> No
     with engine.connect() as conn:
         assert conn.execute(select(User.id).where(User.id == guest_id)).scalar_one_or_none() is None
     engine.dispose()
+
+
+def test_deleting_member_hard_deletes_all_records_and_allows_reregistration(
+    client: TestClient, auth: dict
+) -> None:
+    """Deleting a member removes Member, User, family, membership, and frees phone/email."""
+    group = client.post(
+        "/api/v1/groups",
+        json={
+            "name": f"Hard Delete Group {time.time_ns()}",
+            "city": "Indore",
+            "state": "Madhya Pradesh",
+        },
+        headers=auth,
+    )
+    assert group.status_code in (200, 201), group.text
+    group_id = group.json()["data"]["id"]
+
+    reg_phone = _next_phone()
+    spouse_phone = _next_phone()
+    email = f"harddelete_{time.time_ns()}@example.com"
+    reg_payload = {
+        "full_name": "Hard Delete User",
+        "email": email,
+        "phone_number": reg_phone.removeprefix("+91"),
+        "spouse_mobile": spouse_phone.removeprefix("+91"),
+        "password": PASSWORD,
+        "confirm_password": PASSWORD,
+        "group_id": group_id,
+    }
+    reg_resp = client.post("/api/v1/auth/register", json=reg_payload)
+    assert reg_resp.status_code == 200, reg_resp.text
+    user_id = reg_resp.json()["user"]["id"]
+
+    listing = client.get(
+        "/api/v1/members",
+        params={"group_id": group_id, "page": 1, "page_size": 100},
+        headers=auth,
+    )
+    assert listing.status_code == 200
+    target = next(
+        (m for m in listing.json()["data"] if m.get("contact_phone") == reg_phone or m.get("phone") == reg_phone),
+        None,
+    )
+    assert target is not None
+    member_id = target["id"]
+
+    del_resp = client.delete(f"/api/v1/members/{member_id}", headers=auth)
+    assert del_resp.status_code == 200, del_resp.text
+
+    engine = create_engine(_psycopg_url(), poolclass=NullPool)
+    with engine.connect() as conn:
+        assert conn.execute(select(Member.id).where(Member.id == member_id)).scalar_one_or_none() is None
+        assert conn.execute(select(User.id).where(User.id == user_id)).scalar_one_or_none() is None
+        assert conn.execute(select(FamilyMember.id).where(FamilyMember.member_id == member_id)).scalar_one_or_none() is None
+        assert conn.execute(select(MemberGroupMembership.id).where(MemberGroupMembership.member_id == member_id)).scalar_one_or_none() is None
+        assert conn.execute(
+            select(Notification.id).where(Notification.entity_type == "member", Notification.entity_id == member_id)
+        ).scalar_one_or_none() is None
+    engine.dispose()
+
+    # Re-registering with the exact same phone, spouse mobile, and email must succeed.
+    rereg_resp = client.post("/api/v1/auth/register", json=reg_payload)
+    assert rereg_resp.status_code == 200, rereg_resp.text
+
+
+def test_deleting_guest_hard_deletes_user_and_allows_reregistration(
+    client: TestClient, auth: dict
+) -> None:
+    """Deleting a guest removes the User record so the same phone can re-register."""
+    guest_phone = _next_phone()
+    payload = {
+        "full_name": "Delete Guest User",
+        "phone_number": guest_phone.removeprefix("+91"),
+        "password": PASSWORD,
+        "confirm_password": PASSWORD,
+    }
+    reg_resp = client.post("/api/v1/auth/register-guest", json=payload)
+    assert reg_resp.status_code == 200, reg_resp.text
+    guest_id = reg_resp.json()["user"]["id"]
+
+    del_resp = client.delete(f"/api/v1/guests/{guest_id}", headers=auth)
+    assert del_resp.status_code == 200, del_resp.text
+
+    engine = create_engine(_psycopg_url(), poolclass=NullPool)
+    with engine.connect() as conn:
+        assert conn.execute(select(User.id).where(User.id == guest_id)).scalar_one_or_none() is None
+    engine.dispose()
+
+    rereg_resp = client.post("/api/v1/auth/register-guest", json=payload)
+    assert rereg_resp.status_code == 200, rereg_resp.text

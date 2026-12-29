@@ -26,6 +26,7 @@ from app.repositories.member_repository import (
 )
 from app.schemas.profile import ProfileGroupItem, ProfileOut
 from app.services.audit_service import AuditService
+from app.services.group_status_service import is_group_active
 from app.services.media_service import MediaService
 from app.utils.helpers import format_to_dd_mm_yyyy, parse_any_date
 from app.utils.validators import normalize_phone_number
@@ -399,13 +400,15 @@ class ProfileService:
         await self.session.flush()
         return media.url
 
-    def build_profile(self, member: Member) -> ProfileOut:
+    def build_profile(
+        self, member: Member, *, include_inactive: bool = False
+    ) -> ProfileOut:
         """Build the profile view for an already-loaded member.
 
         ``member.group`` and ``member.location`` must be eager loaded; they use
         the default lazy strategy and cannot be loaded inside the async session.
         """
-        return self._build_profile(member)
+        return self._build_profile(member, include_inactive=include_inactive)
 
     def get_profile_dict(self, member: Member) -> dict[str, str | None]:
         """Return the raw profile values dict, avoiding intermediate model instantiation."""
@@ -433,7 +436,7 @@ class ProfileService:
         return values
 
     def get_member_groups_info(
-        self, member: Member
+        self, member: Member, *, include_inactive: bool = False
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         groups: list[dict[str, Any]] = []
         primary_info: dict[str, Any] = {}
@@ -444,6 +447,8 @@ class ProfileService:
         for m in sorted_memberships:
             grp = m.group
             if grp is not None and getattr(grp, "is_deleted", False):
+                continue
+            if not include_inactive and grp is not None and not is_group_active(grp):
                 continue
             gid = str(m.group_id)
             gcode = grp.group_id if grp and grp.group_id else None
@@ -465,7 +470,13 @@ class ProfileService:
                     "membership_number": mnum,
                 }
 
-        if not groups and member.group and not getattr(member.group, "is_deleted", False):
+        member_group_visible = (
+            member.group is not None
+            and not getattr(member.group, "is_deleted", False)
+            and (include_inactive or is_group_active(member.group))
+        )
+        if not groups and not sorted_memberships and member_group_visible:
+            assert member.group is not None
             gid = str(member.group.id)
             gcode = member.group.group_id
             gname = member.group.name
@@ -485,20 +496,31 @@ class ProfileService:
             }
 
         if groups and not primary_info:
+            # Effective primary fallback when original priority-1 group is inactive.
+            groups[0]["is_primary"] = True
             primary_info = {
                 "group_id": groups[0]["group_id"],
+                "group_code": groups[0]["group_code"],
                 "group_name": groups[0]["group_name"],
                 "membership_number": groups[0]["membership_number"],
             }
 
-        if not primary_info.get("membership_number") and member.membership_number:
+        if (
+            not primary_info.get("membership_number")
+            and member.membership_number
+            and primary_info.get("group_id") == (str(member.group_id) if member.group_id else None)
+        ):
             primary_info["membership_number"] = member.membership_number
 
         return groups, primary_info
 
-    def _build_profile(self, member: Member) -> ProfileOut:
+    def _build_profile(
+        self, member: Member, *, include_inactive: bool = False
+    ) -> ProfileOut:
         values = self.get_profile_dict(member)
-        groups, primary_info = self.get_member_groups_info(member)
+        groups, primary_info = self.get_member_groups_info(
+            member, include_inactive=include_inactive
+        )
         values["groups"] = groups
         if primary_info.get("group_id"):
             values["group_id"] = primary_info["group_id"]
@@ -508,15 +530,29 @@ class ProfileService:
             values["social_group_association_name"] = primary_info["group_name"]
         if primary_info.get("membership_number"):
             values["membership_number"] = primary_info["membership_number"]
+        elif not primary_info and not include_inactive and (
+            (member.group is not None and not is_group_active(member.group))
+            or bool(getattr(member, "group_memberships", None))
+        ):
+            values["group_id"] = None
+            values["group_name"] = None
+            values["social_group_name"] = None
+            values["social_group_association_name"] = None
+            values["membership_number"] = None
 
         memberships = getattr(member, "group_memberships", None) or []
         sorted_memberships = sorted(memberships, key=lambda item: item.priority)
         group_memberships: list[dict[str, Any]] = []
+        has_primary = False
         for m in sorted_memberships:
             grp = m.group
             if grp is not None and getattr(grp, "is_deleted", False):
                 continue
+            if not include_inactive and grp is not None and not is_group_active(grp):
+                continue
             mnum = m.membership_number or (member.membership_number if m.is_primary else None)
+            if m.is_primary:
+                has_primary = True
             group_memberships.append({
                 "id": m.id,
                 "group_id": m.group_id,
@@ -528,7 +564,16 @@ class ProfileService:
                 "joined_at": m.joined_at,
             })
 
-        if not group_memberships and member.group and not getattr(member.group, "is_deleted", False):
+        if group_memberships and not has_primary:
+            group_memberships[0]["is_primary"] = True
+
+        member_group_visible = (
+            member.group is not None
+            and not getattr(member.group, "is_deleted", False)
+            and (include_inactive or is_group_active(member.group))
+        )
+        if not group_memberships and not sorted_memberships and member_group_visible:
+            assert member.group is not None
             group_memberships.append({
                 "id": member.id,
                 "group_id": member.group.id,

@@ -61,7 +61,10 @@ async def test_get_current_user_rejects_stale_token_version():
     valid_token = create_access_token(subject=str(user.id), token_version=2)
 
     db = AsyncMock()
-    with patch("app.dependencies.UserRepository") as repo_cls:
+    with (
+        patch("app.dependencies.UserRepository") as repo_cls,
+        patch("app.dependencies.assert_user_group_access", new=AsyncMock()),
+    ):
         repo_cls.return_value.get_by_id = AsyncMock(return_value=user)
 
         # Matching token_version succeeds
@@ -134,7 +137,10 @@ async def test_refresh_rejects_revoked_or_version_mismatched_token():
     session.execute = AsyncMock(
         return_value=SimpleNamespace(scalar_one_or_none=lambda: valid_row)
     )
-    refreshed = await service.refresh(refresh_token=valid_refresh)
+    with patch(
+        "app.services.auth_service.assert_user_group_access", new=AsyncMock()
+    ):
+        refreshed = await service.refresh(refresh_token=valid_refresh)
     assert refreshed["user"].role.name == RoleName.GROUP_ADMIN.value
     assert decode_access_token(refreshed["tokens"]["access_token"])["tv"] == 2
     assert decode_refresh_token(refreshed["tokens"]["refresh_token"])["tv"] == 2

@@ -63,11 +63,13 @@ class EventCreate(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     title_hi: str | None = Field(default=None, max_length=255)
     description: str | None = None
+    description_hi: str | None = None
     event_date: date | None = None
     event_time: time | None = None
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     venue_name: str | None = Field(default=None, max_length=255)
+    venue_name_hi: str | None = Field(default=None, max_length=255)
     venue_address: str | None = None
     cover_image_url: str | None = None
     cover_image_thumb_url: str | None = None
@@ -133,11 +135,13 @@ class EventUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=255)
     title_hi: str | None = Field(default=None, max_length=255)
     description: str | None = None
+    description_hi: str | None = None
     event_date: date | None = None
     event_time: time | None = None
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     venue_name: str | None = Field(default=None, max_length=255)
+    venue_name_hi: str | None = Field(default=None, max_length=255)
     venue_address: str | None = None
     cover_image_url: str | None = None
     cover_image_thumb_url: str | None = None
@@ -245,11 +249,13 @@ class EventOut(BaseModel):
     title: str
     title_hi: str | None = None
     description: str | None = None
+    description_hi: str | None = None
     event_date: str | None = None
     event_time: str | None = None
     starts_at: datetime
     ends_at: datetime | None = None
     venue_name: str | None = None
+    venue_name_hi: str | None = None
     venue_address: str | None = None
     cover_image_url: str | None = None
     cover_image_thumb_url: str | None = None

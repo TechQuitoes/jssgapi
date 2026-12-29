@@ -7,12 +7,14 @@ from fastapi import Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.core.exceptions import ForbiddenException
 from app.core.jwt import decode_access_token
 from app.core.permissions import require_permission as check_permission
 from app.core.security import bearer_scheme, is_token_version_valid
 from app.database import get_db
 from app.models.user import User
 from app.repositories.user_repository import UserRepository
+from app.services.group_status_service import assert_user_group_access
 
 settings = get_settings()
 
@@ -57,6 +59,7 @@ async def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is disabled",
         )
+    await assert_user_group_access(db, user)
     return user
 
 
@@ -79,6 +82,10 @@ async def get_optional_user(
     if user is None or user.is_deleted or not user.is_active:
         return None
     if not is_token_version_valid(payload, user.token_version):
+        return None
+    try:
+        await assert_user_group_access(db, user)
+    except ForbiddenException:
         return None
     return user
 

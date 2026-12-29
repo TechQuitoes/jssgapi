@@ -32,6 +32,7 @@ from app.schemas.auth import (
 )
 from app.schemas.user import UserOut
 from app.services.auth_service import AuthService
+from app.services.group_status_service import resolve_user_out
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -55,7 +56,7 @@ async def login(body: LoginRequest, request: Request, db: DBSession):
         user_agent=ua,
     )
     return AuthResponse(
-        user=UserOut.model_validate(result["user"]),
+        user=await resolve_user_out(db, result["user"]),
         tokens=result["tokens"],
     )
 
@@ -73,7 +74,7 @@ async def otp_login(body: OtpLoginRequest, request: Request, db: DBSession):
         user_agent=ua,
     )
     return AuthResponse(
-        user=UserOut.model_validate(result["user"]),
+        user=await resolve_user_out(db, result["user"]),
         tokens=result["tokens"],
     )
 
@@ -184,7 +185,7 @@ async def verify_otp(body: OtpVerifyRequest, request: Request, db: DBSession):
         phone=body.phone, code=body.otp, ip_address=ip, user_agent=ua
     )
     return AuthResponse(
-        user=UserOut.model_validate(result["user"]),
+        user=await resolve_user_out(db, result["user"]),
         tokens=result["tokens"],
     )
 
@@ -197,7 +198,7 @@ async def refresh_token(body: RefreshRequest, request: Request, db: DBSession):
         refresh_token=body.refresh_token, ip_address=ip, user_agent=ua
     )
     return AuthResponse(
-        user=UserOut.model_validate(result["user"]),
+        user=await resolve_user_out(db, result["user"]),
         tokens=result["tokens"],
     )
 
@@ -209,8 +210,8 @@ async def logout(body: LogoutRequest, db: DBSession, current_user: CurrentUser):
 
 
 @router.get("/me", response_model=UserOut)
-async def me(current_user: CurrentUser):
-    return current_user
+async def me(current_user: CurrentUser, db: DBSession):
+    return await resolve_user_out(db, current_user)
 
 
 @router.post("/change-password")

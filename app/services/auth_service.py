@@ -48,6 +48,11 @@ from app.models.user import RefreshToken, Role, User
 from app.repositories.member_repository import MemberRepository
 from app.repositories.user_repository import UserRepository
 from app.services.audit_service import AuditService
+from app.services.group_status_service import (
+    assert_user_group_access,
+    is_group_active,
+)
+from app.services.member_deletion_service import purge_soft_deleted_conflicts
 from app.utils.helpers import hash_refresh_token
 from app.utils.validators import (
     normalize_phone_number,
@@ -145,6 +150,12 @@ class AuthService:
         if email and await self.users.get_by_email(email):
             raise AlreadyExistsException("This email is already registered.")
 
+        await purge_soft_deleted_conflicts(
+            self.session,
+            phones=[verified_phone, *([norm_spouse_phone] if norm_spouse_phone else [])],
+            emails=[email] if email else (),
+        )
+
         role_row = await self._resolve_registration_role(None)
         if role_row is None:
             raise BadRequestException("Role is not configured yet")
@@ -157,8 +168,8 @@ class AuthService:
                 )
             )
             selected_group = result.scalar_one_or_none()
-            if selected_group is None:
-                raise BadRequestException("Selected group not found")
+            if selected_group is None or not is_group_active(selected_group):
+                raise BadRequestException("Selected group not found or inactive")
         elif group_name is not None and group_name.strip():
             cleaned_name = group_name.strip().casefold()
             result = await self.session.execute(
@@ -168,8 +179,8 @@ class AuthService:
                 )
             )
             selected_group = result.scalars().first()
-            if selected_group is None:
-                raise BadRequestException("Selected group not found")
+            if selected_group is None or not is_group_active(selected_group):
+                raise BadRequestException("Selected group not found or inactive")
 
         selected_group_id = selected_group.id if selected_group is not None else None
         selected_group_name = selected_group.name if selected_group is not None else None
@@ -278,6 +289,8 @@ class AuthService:
                 "This phone number is already registered."
             )
 
+        await purge_soft_deleted_conflicts(self.session, phones=[verified_phone])
+
         role_row = await Role.get_or_create(
             self.session, RoleName.GUEST, "Guest user with limited view access"
         )
@@ -341,6 +354,8 @@ class AuthService:
             raise ForbiddenException(
                 "Your registration is pending approval by the Group Admin. Please wait for approval before logging in."
             )
+
+        await assert_user_group_access(self.session, user)
 
     async def _login_existing_firebase_user(
         self,
@@ -548,12 +563,13 @@ class AuthService:
     ) -> dict:
         normalized = normalize_phone_number(phone)
         user = await self._get_user_by_phone_forms(normalized)
-        if user is None:
+        if user is None or user.is_deleted:
             raise NotFoundException(
                 "Account not found for this phone number. Please register first."
             )
         if not user.is_active:
             raise UnauthorizedException("Account is not active")
+        await assert_user_group_access(self.session, user)
 
         now = datetime.now(UTC)
         hour_ago = now - timedelta(hours=1)
@@ -655,8 +671,9 @@ class AuthService:
             raise UnauthorizedException("OTP has expired. Please request a new one.")
 
         user = await self.users.get_by_id(otp.user_id) if otp.user_id else None
-        if user is None or not user.is_active:
+        if user is None or user.is_deleted or not user.is_active:
             raise UnauthorizedException("Account not found or inactive")
+        await self._assert_user_approved(user)
 
         otp.verified_at = now
         user.is_phone_verified = True
@@ -719,6 +736,8 @@ class AuthService:
             raise UnauthorizedException(
                 "Session invalidated due to account changes. Please log in again."
             )
+
+        await assert_user_group_access(self.session, user)
 
         stored.revoked_at = datetime.now(UTC)
         await self.session.flush()

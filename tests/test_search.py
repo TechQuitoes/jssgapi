@@ -640,19 +640,31 @@ def test_search_members_is_paginated(client, world):
 
 
 def test_group_admin_search_is_scoped(client, world):
+    """GROUP_ADMIN searches full approved member & group directories unless group_id is passed."""
     headers = _auth(world["tokens"]["GROUP_ADMIN"])
 
+    # Full directory access across groups for members & groups
     resp = client.get(
         f"/api/v1/search?q={world['member_b_name']}&type=members", headers=headers
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["data"]["members"]["items"] == []
+    assert str(world["member_b_id"]) in {
+        item["id"] for item in resp.json()["data"]["members"]["items"]
+    }
 
-    resp = client.get("/api/v1/search?q=SearchGroup&type=groups", headers=headers)
-    assert resp.status_code == 200, resp.text
-    ids = {item["id"] for item in resp.json()["data"]["groups"]["items"]}
+    # Explicit group_id narrows results
+    resp_narrow = client.get(
+        f"/api/v1/search?q={world['member_b_name']}&type=members&group_id={world['group_a_id']}",
+        headers=headers,
+    )
+    assert resp_narrow.status_code == 200, resp_narrow.text
+    assert resp_narrow.json()["data"]["members"]["items"] == []
+
+    resp_groups = client.get("/api/v1/search?q=SearchGroup&type=groups", headers=headers)
+    assert resp_groups.status_code == 200, resp_groups.text
+    ids = {item["id"] for item in resp_groups.json()["data"]["groups"]["items"]}
     assert str(world["group_a_id"]) in ids
-    assert str(world["group_b_id"]) not in ids
+    assert str(world["group_b_id"]) in ids
 
 
 def test_single_character_search_matches_name_surname_city_and_spouse(client, world):
