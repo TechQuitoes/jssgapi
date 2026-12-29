@@ -12,6 +12,7 @@ _WORD_SPLIT_RE = re.compile(r"[\s,.\-_/]+")
 _EMERGENCY_WORD_SPLIT_RE = re.compile(r"[\s,.\-_/()]+")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
 _NON_DIGITS_RE = re.compile(r"[^0-9]")
+_PHONE_TOKEN_RE = re.compile(r"^[+\d\s().-]+$")
 
 # Independent Devanagari vowels
 _VOWELS: dict[str, str] = {
@@ -154,6 +155,16 @@ def digits_only(text: str | None) -> str:
     if not text:
         return ""
     return _NON_DIGITS_RE.sub("", text)
+
+
+def is_phone_token(text: str | None) -> bool:
+    """True only when ``text`` is purely phone-like (digits & phone separators, NO letters)."""
+    if not text:
+        return False
+    stripped = text.strip()
+    if not stripped or not _PHONE_TOKEN_RE.fullmatch(stripped):
+        return False
+    return any(ch.isdigit() for ch in stripped)
 
 
 def split_words(text: str | None, *, include_parens: bool = False) -> list[str]:
@@ -480,7 +491,8 @@ def text_phonetic_keys(*parts: str | None) -> str:
         if not part:
             continue
         for word in split_words(part, include_parens=True):
-            # Only index words whose Latin length >= 2 so tiny noise words don't pollute keys
+            if any(ch.isdigit() for ch in word):
+                continue
             pkey = phonetic_key(word)
             if len(pkey) >= 2 and pkey not in seen:
                 seen.add(pkey)
@@ -504,12 +516,12 @@ def query_token_variants(token: str) -> list[str]:
 
 
 def query_token_phonetic(token: str) -> str | None:
-    """Return phonetic key for a query token ONLY when ``len(token) >= 3`` and ``len(key) >= 2``."""
+    """Return phonetic key for a query token ONLY when ``len(token) >= 3``, ``len(key) >= 2``, and no digits."""
     clean = token.strip()
     if len(clean) < 3:
         return None
-    # Do not run phonetic fallback on pure numeric tokens (phones/IDs)
-    if clean.isdigit():
+    # Never run phonetic fallback on tokens containing digits (IDs, codes, phones, mixed alphanumeric)
+    if any(ch.isdigit() for ch in clean):
         return None
     key = phonetic_key(clean)
     if len(key) < 2:

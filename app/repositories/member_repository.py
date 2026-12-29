@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from sqlalchemy import String, and_, case, cast, func, or_, select
+from sqlalchemy import String, and_, case, cast, false, func, or_, select
 from sqlalchemy.orm import aliased, selectinload
 
 from app.core.constants import LEGACY_ROLE_ALIASES, RoleName
@@ -34,6 +34,7 @@ from app.utils.search_normalize import (
     build_search_latin_text,
     contains_devanagari,
     digits_only,
+    is_phone_token,
     phonetic_key,
     query_token_phonetic,
     query_token_variants,
@@ -435,14 +436,17 @@ def _member_term_conditions(term: str):
         )
         .exists()
     )
+    fam_phone_conds = phone_match_conditions(FamilyMember.contact_phone, term, min_digits=3)
     spouse_phone_exists = (
         select(FamilyMember.id)
         .where(
             FamilyMember.member_id == Member.id,
             spouse_relationship_filter(),
-            or_(*phone_match_conditions(FamilyMember.contact_phone, term, min_digits=3)),
+            or_(*fam_phone_conds),
         )
         .exists()
+        if fam_phone_conds
+        else false()
     )
     sg_sec = aliased(SocialGroup)
     secondary_group_exists = (
@@ -615,14 +619,17 @@ def _member_token_score(term: str):
     spouse_phone_conds = phone_match_conditions(
         Member.profile_data["spouse_mobile"].astext, term, min_digits=3
     ) + phone_match_conditions(Member.search_spouse_phone, term, min_digits=3)
+    fam_phone_conds = phone_match_conditions(FamilyMember.contact_phone, term, min_digits=3)
     spouse_phone_exists = (
         select(FamilyMember.id)
         .where(
             FamilyMember.member_id == Member.id,
             spouse_relationship_filter(),
-            or_(*phone_match_conditions(FamilyMember.contact_phone, term, min_digits=3)),
+            or_(*fam_phone_conds),
         )
         .exists()
+        if fam_phone_conds
+        else false()
     )
     compact_cond = compact_id_condition(
         Member.membership_number, term, precomputed_col=Member.search_compact_id, min_len=2
@@ -746,9 +753,11 @@ def _member_token_score(term: str):
             ),
         ]
     )
-    if spouse_phone_conds:
+    if spouse_phone_conds and spouse_phone_exists is not None:
         tier_cases.append((or_(*spouse_phone_conds, spouse_phone_exists), 7000))
-    else:
+    elif spouse_phone_conds:
+        tier_cases.append((or_(*spouse_phone_conds), 7000))
+    elif spouse_phone_exists is not None:
         tier_cases.append((spouse_phone_exists, 7000))
 
     tier_cases.extend(
@@ -938,8 +947,8 @@ def find_matched_spouse_name(member: Member, query: str | None) -> str | None:
                     qp = query_token_phonetic(tok)
                     if qp and qp in name_phonetics:
                         matched_tok = True
-            # Phone digits match (len >= 3)
-            if not matched_tok and sp_phone:
+            # Phone digits match ONLY when token is purely phone-like (len >= 3)
+            if not matched_tok and sp_phone and is_phone_token(tok):
                 d = digits_only(tok)
                 if len(d) >= 3:
                     if d in sp_phone or (d.startswith("91") and len(d) > 10 and d[2:] in sp_phone):

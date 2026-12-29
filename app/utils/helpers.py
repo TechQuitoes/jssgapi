@@ -115,16 +115,15 @@ def escape_like(value: str) -> str:
 
 
 def phone_digit_needles(query: str) -> list[str]:
-    """Return normalized digit-only substrings when query looks like a phone fragment."""
+    """Return normalized digit-only substrings ONLY when query is purely phone-like (no letters)."""
     stripped = query.strip()
     if not stripped:
         return []
+    is_phone_chars = bool(re.fullmatch(r"[+\d\s().-]+", stripped))
+    if not is_phone_chars:
+        return []
     digits = re.sub(r"\D", "", stripped)
     if not digits:
-        return []
-    # Only treat as phone search if the query is phone-like or has >= 3 digits
-    is_phone_chars = bool(re.fullmatch(r"[+\d\s().-]+", stripped))
-    if not is_phone_chars and len(digits) < 3:
         return []
     needles = [digits]
     if digits.startswith("91") and len(digits) > 10:

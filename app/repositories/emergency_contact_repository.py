@@ -15,7 +15,7 @@ from app.repositories.search_utils import (
     word_start_variants,
 )
 from app.utils.helpers import escape_like
-from app.utils.search_normalize import digits_only, tokenize_search_query
+from app.utils.search_normalize import digits_only, is_phone_token, tokenize_search_query
 
 
 class EmergencyContactRepository(BaseRepository[EmergencyContact]):
@@ -38,14 +38,14 @@ class EmergencyContactRepository(BaseRepository[EmergencyContact]):
 
         # Single-character tokens stop here (no mid-word / description noise)
         if len(clean) < 2:
-            if len(digits) >= 2:
+            if is_phone_token(clean) and len(digits) >= 2:
                 conds.append(
                     ilike_contains(EmergencyContact.phone_digits, f"%{escape_like(digits)}%")
                 )
             return or_(*conds)
 
-        # Length >= 2: allow phone substring (digits >= 2), title substring, and description
-        if len(digits) >= 2:
+        # Length >= 2: allow phone substring (pure phone digits >= 2), title substring, and description
+        if is_phone_token(clean) and len(digits) >= 2:
             conds.append(
                 ilike_contains(EmergencyContact.phone_digits, f"%{escape_like(digits)}%")
             )
@@ -100,8 +100,8 @@ class EmergencyContactRepository(BaseRepository[EmergencyContact]):
                 8000,
             )
         )
-        # 4. Substring on phone_number digits (len >= 2)
-        if len(digits) >= 2:
+        # 4. Substring on phone_number digits (pure phone token len >= 2)
+        if is_phone_token(clean) and len(digits) >= 2:
             cases.append(
                 (
                     or_(

@@ -12,6 +12,7 @@ from app.utils.helpers import escape_like, phone_digit_needles
 from app.utils.search_normalize import (
     compact_alnum,
     digits_only,
+    is_phone_token,
     query_token_phonetic,
     query_token_variants,
 )
@@ -82,45 +83,41 @@ def contains_variants(col, term: str) -> ColumnElement[bool]:
 def phone_match_conditions(
     col, term: str, *, min_digits: int = 3
 ) -> list[ColumnElement[bool]]:
-    """Match a phone column against raw text and normalized digits (ignoring spaces, dashes, +91).
-
-    Requires at least ``min_digits`` digits before running normalized-digit matching so
-    1-2 character text/number searches stay clean.
-    """
-    _, _, contains, _ = like_patterns(term)
+    """Match a phone column ONLY when ``term`` is purely phone-like (no letters) with >= ``min_digits``."""
     stripped = term.strip()
-    digits = digits_only(stripped)
-    is_phone_fragment = bool(re.fullmatch(r"[+\d\s().-]+", stripped)) if stripped else False
-    conds: list[ColumnElement[bool]] = []
-    if is_phone_fragment and len(digits) < min_digits:
+    if not is_phone_token(stripped):
         return []
-    if not is_phone_fragment:
-        conds.append(ilike_contains(col, contains))
-    if len(digits) >= min_digits:
-        conds.append(ilike_contains(col, contains))
-        needles = phone_digit_needles(term) or [digits]
-        cleaned_col = func.regexp_replace(func.coalesce(col, ""), r"[^0-9]", "", "g")
-        for needle in needles:
-            if len(needle) >= min_digits:
-                conds.append(cleaned_col.ilike(f"%{needle}%"))
+    digits = digits_only(stripped)
+    if len(digits) < min_digits:
+        return []
+    _, _, contains, _ = like_patterns(stripped)
+    conds: list[ColumnElement[bool]] = [ilike_contains(col, contains)]
+    needles = phone_digit_needles(stripped) or [digits]
+    cleaned_col = func.regexp_replace(func.coalesce(col, ""), r"[^0-9]", "", "g")
+    for needle in needles:
+        if len(needle) >= min_digits:
+            conds.append(cleaned_col.ilike(f"%{needle}%"))
     return list(dict.fromkeys(conds))
 
 
 def phone_prefix_conditions(
     col, term: str, *, min_digits: int = 3
 ) -> list[ColumnElement[bool]]:
-    """Prefix match for phone columns (both raw and normalized digits)."""
-    digits = digits_only(term)
+    """Prefix match for phone columns ONLY when ``term`` is purely phone-like with >= ``min_digits``."""
+    stripped = term.strip()
+    if not is_phone_token(stripped):
+        return []
+    digits = digits_only(stripped)
     if len(digits) < min_digits:
         return []
-    _, prefix, _, _ = like_patterns(term)
+    _, prefix, _, _ = like_patterns(stripped)
     conds: list[ColumnElement[bool]] = [ilike_prefix(col, prefix)]
-    needles = phone_digit_needles(term) or [digits]
+    needles = phone_digit_needles(stripped) or [digits]
     cleaned_col = func.regexp_replace(func.coalesce(col, ""), r"[^0-9]", "", "g")
     for needle in needles:
         if len(needle) >= min_digits:
             conds.append(cleaned_col.ilike(f"{needle}%"))
-    return conds
+    return list(dict.fromkeys(conds))
 
 
 def compact_id_condition(

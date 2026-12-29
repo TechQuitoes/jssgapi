@@ -73,6 +73,8 @@ def client():
 def parity_world(client):
     engine = create_engine(_psycopg_url(), poolclass=NullPool)
     m = uuid.uuid4().hex[:8]
+    num_suffix = str(int(time.time() * 1000))[-5:]
+    fam_phone_digits = f"98765{num_suffix}"
     with Session(engine) as session:
         roles = {
             r.name: r
@@ -269,7 +271,7 @@ def parity_world(client):
             Member(
                 user_id=u.id,
                 group_id=grp_a.id,
-                first_name=f"PageSlice{idx}{m}",
+                first_name=f"PageSlice{m}_{idx}",
                 last_name="Ordered",
                 membership_status="APPROVED",
             )
@@ -288,7 +290,7 @@ def parity_world(client):
             member_id=m_rohan.id,
             name=f"Kavita Patni {m}",
             relationship_type="पत्नी (Wife)",
-            contact_phone="+91 98765 43210",
+            contact_phone=f"+91 {fam_phone_digits[:5]} {fam_phone_digits[5:]}",
             is_visible=True,
             is_approved=True,
         )
@@ -414,6 +416,8 @@ def parity_world(client):
             "ad_id": ad_active.id,
             "fee_ob_id": fee_ob.id,
             "fee_payment_id": fee_payment.id,
+            "fam_phone_digits": fam_phone_digits,
+            "num_suffix": num_suffix,
             "tokens": {
                 "SUPER_ADMIN": _login(client, u_super.phone_number),
                 "GROUP_ADMIN": _login(client, u_ga.phone_number),
@@ -514,7 +518,7 @@ def test_case_5_spouse_name_and_mobile_returns_matched_spouse_name(client, parit
     assert item["matched_spouse_name"] == f"Neha Sethi {m}"
 
     # FamilyMember spouse with Hindi relationship ("पत्नी (Wife)") & mobile
-    r_fam = client.get("/api/v1/members?query=9876543210", headers=headers)
+    r_fam = client.get(f"/api/v1/members?query={parity_world['fam_phone_digits']}", headers=headers)
     assert r_fam.status_code == 200
     fam_item = next(i for i in r_fam.json()["data"] if i["id"] == str(parity_world["m_rohan_id"]))
     assert fam_item["matched_spouse_name"] == f"Kavita Patni {m}"
@@ -669,3 +673,61 @@ def test_case_13_pagination_non_overlapping_ordered_slices(client, parity_world)
 
     assert len(seen) == 5
     assert len(set(seen)) == 5
+
+
+def test_case_14_mixed_alphanumeric_does_not_leak_phone_or_phonetic_matches(client, parity_world):
+    """Mixed letter+digit tokens must NOT extract digits for phone matching or strip digits for phonetic keys."""
+    engine = parity_world["engine"]
+    headers = _auth(parity_world["tokens"]["SUPER_ADMIN"])
+    sfx = parity_world["num_suffix"]
+
+    with Session(engine) as session:
+        # Member & Group with "999" in phone and MP-09-010-* membership numbers
+        m76 = Member(
+            group_id=parity_world["grp_a_id"],
+            first_name="MPTarget76",
+            last_name="ExactID",
+            membership_number=f"MP090{sfx}76",
+            contact_phone=f"+91 98{sfx} 99901"[:20],
+            membership_status="APPROVED",
+        )
+        m13 = Member(
+            group_id=parity_world["grp_a_id"],
+            first_name="MPOther13",
+            last_name="SameGroup",
+            membership_number=f"MP090{sfx}13",
+            contact_phone=f"+91 98{sfx} 99902"[:20],
+            membership_status="APPROVED",
+        )
+        m31 = Member(
+            group_id=parity_world["grp_a_id"],
+            first_name="MPOther31",
+            last_name="SameGroup",
+            membership_number=f"MP090{sfx}31",
+            contact_phone=f"+91 98{sfx} 99903"[:20],
+            membership_status="APPROVED",
+        )
+        session.add_all([m76, m13, m31])
+        session.commit()
+        extra_ids = [m76.id, m13.id, m31.id]
+
+    try:
+        # 1. Mixed alphanumeric with 3 digits must return 0 results across all categories
+        r_none = client.get("/api/v1/search?q=xyzzynonexistent999", headers=headers)
+        assert r_none.status_code == 200, r_none.text
+        assert r_none.json()["summary"]["total_results"] == 0, r_none.json()["summary"]
+
+        # 2. Compact ID query "mp090<sfx>76" must return ONLY m76 (not m13 or m31)
+        r_id = client.get(f"/api/v1/members?query=mp090{sfx}76", headers=headers)
+        assert r_id.status_code == 200, r_id.text
+        found_ids = {i["id"] for i in r_id.json()["data"]}
+        assert found_ids == {str(m76.id)}
+
+        # 3. Pure-digit query "99901" still triggers phone digit matching
+        r_digits = client.get("/api/v1/search?q=99901&type=members", headers=headers)
+        assert r_digits.status_code == 200, r_digits.text
+        assert str(m76.id) in {i["id"] for i in r_digits.json()["data"]["members"]["items"]}
+    finally:
+        with Session(engine) as session:
+            session.execute(delete(Member).where(Member.id.in_(extra_ids)))
+            session.commit()
